@@ -50,4 +50,8 @@ master](harness-ulid:01M8EJH0JECMXNPSF5HFNASFSQ@personal-tasks).
 ## Статус
 
 - 27.11 — репозиторий заведён, оформлен миньоном; код ещё не написан.
-- Следующий шаг — задача реализации по утверждённым требованиям.
+- 28.11 — подключён remote `https://github.com/AndreyQC/asisay-video`
+  (`origin`, ветка `main`); заведена задача реализации
+  `20261128_558` (план — в мастере, стаб — здесь).
+- Следующий шаг — реализация пайплайна по REQ-00001…REQ-00012: workspace
+  `crates/core`, `crates/cli`, `crates/format`, `apps/ui`.
