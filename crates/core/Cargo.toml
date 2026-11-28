@@ -1,0 +1,10 @@
+[package]
+name = "asisay-video-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ядро пайплайна asisay-video: детект сцен, кадры+OCR, ASR+диаризация, join, индекс"
+
+[dependencies]
+asisay-video-format = { workspace = true }
+serde_json = { workspace = true }

@@ -51,7 +51,10 @@ master](harness-ulid:01M8EJH0JECMXNPSF5HFNASFSQ@personal-tasks).
 
 - 27.11 — репозиторий заведён, оформлен миньоном; код ещё не написан.
 - 28.11 — подключён remote `https://github.com/AndreyQC/asisay-video`
-  (`origin`, ветка `main`); заведена задача реализации
-  `20261128_558` (план — в мастере, стаб — здесь).
-- Следующий шаг — реализация пайплайна по REQ-00001…REQ-00012: workspace
-  `crates/core`, `crates/cli`, `crates/format`, `apps/ui`.
+  (`origin`, ветка `dev`); заведена задача реализации `20261128_558`
+  (план — в мастере, стаб — здесь).
+- 28.11 — **инкремент 1: каркас workspace** — `crates/format` (форматы
+  артефактов и таймкоды), `crates/core` (этапы пайплайна и заглушки слоёв),
+  `crates/cli` (бинарник `asisay-video`: `run`, `search`, `stages`,
+  `version`, `help`). `cargo build` и `cargo test` (13 тестов) — зелёные.
+  Следующий шаг — `apps/ui` (Tauri) и реализация слоёв по очереди.

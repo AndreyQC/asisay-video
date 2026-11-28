@@ -1,0 +1,150 @@
+//! Ядро пайплайна asisay-video.
+//!
+//! Ядро не знает про интерфейсы: CLI и UI вызывают один и тот же API
+//! (REQ-00001, REQ-00002, REQ-00003). Весь код пайплайна пишется по
+//! утверждённым требованиям (конвенция §8).
+//!
+//! Раскладка слоёв — по [разбору прототипа](harness-ulid:
+//! 01M8BWHZ9R6M65C1JES64W55GH@personal-tasks) §9.
+
+pub mod asr;
+pub mod frame;
+pub mod index;
+pub mod join;
+pub mod scene;
+
+pub use asisay_video_format as format;
+
+use std::fmt;
+use std::path::Path;
+
+/// Версия пайплайна: хранится рядом с индексом, чтобы результат был
+/// воспроизводим (REQ-00009).
+pub const PIPELINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Слои пайплайна — в порядке выполнения.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Детект смысловых сцен (REQ-00004).
+    SceneDetect,
+    /// Извлечение кадров и OCR (REQ-00005).
+    FramesAndOcr,
+    /// Распознавание речи и диаризация (REQ-00006, REQ-00010).
+    Asr,
+    /// Join «сцена → реплики» (REQ-00007).
+    Join,
+    /// Индекс и поиск (REQ-00008).
+    Index,
+}
+
+impl Stage {
+    /// Все слои в порядке выполнения.
+    pub const ALL: [Stage; 5] = [
+        Stage::SceneDetect,
+        Stage::FramesAndOcr,
+        Stage::Asr,
+        Stage::Join,
+        Stage::Index,
+    ];
+
+    /// Человекочитаемое имя слоя.
+    pub fn title(self) -> &'static str {
+        match self {
+            Stage::SceneDetect => "детект сцен",
+            Stage::FramesAndOcr => "кадры + OCR",
+            Stage::Asr => "ASR + диаризация",
+            Stage::Join => "join сцена → реплики",
+            Stage::Index => "индекс и поиск",
+        }
+    }
+}
+
+impl fmt::Display for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.title())
+    }
+}
+
+/// Ошибка пайплайна.
+#[derive(Debug)]
+pub enum PipelineError {
+    /// Слой ещё не реализован — с указанием требования.
+    NotImplemented(&'static str),
+    /// Ошибка ввода-вывода.
+    Io(String),
+    /// Некорректные аргументы или конфигурация.
+    Invalid(String),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PipelineError::NotImplemented(req) => {
+                write!(f, "слой не реализован: {req}")
+            }
+            PipelineError::Io(msg) => write!(f, "ошибка ввода-вывода: {msg}"),
+            PipelineError::Invalid(msg) => write!(f, "некорректные данные: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+impl From<std::io::Error> for PipelineError {
+    fn from(e: std::io::Error) -> Self {
+        PipelineError::Io(e.to_string())
+    }
+}
+
+/// Итог прогона пайплайна.
+#[derive(Debug, Default, Clone)]
+pub struct PipelineSummary {
+    /// Число сцен в представлении.
+    pub scenes: usize,
+    /// Число реплик в транскрипте.
+    pub utterances: usize,
+    /// Версия пайплайна, которой получен результат.
+    pub pipeline_version: String,
+}
+
+/// Запуск пайплайна по видеозаписи.
+///
+/// Реализация слоёв — по мере готовности; сейчас доступен только каркас
+/// (задача реализации `20261128_558`).
+pub fn run(_video: &Path, _stages: &[Stage]) -> Result<PipelineSummary, PipelineError> {
+    Err(PipelineError::NotImplemented(
+        "пайплайн в разработке (задача 20261128_558)",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_order_is_stable() {
+        let titles: Vec<&str> = Stage::ALL.iter().map(|s| s.title()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "детект сцен",
+                "кадры + OCR",
+                "ASR + диаризация",
+                "join сцена → реплики",
+                "индекс и поиск",
+            ]
+        );
+    }
+
+    #[test]
+    fn pipeline_version_is_not_empty() {
+        assert!(!PIPELINE_VERSION.is_empty());
+    }
+
+    #[test]
+    fn run_reports_not_implemented() {
+        let err = run(Path::new("video.mp4"), &Stage::ALL).expect_err("слой не готов");
+        assert!(matches!(err, PipelineError::NotImplemented(_)));
+        assert!(err.to_string().contains("20261128_558"));
+    }
+}
