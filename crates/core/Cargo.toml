@@ -7,4 +7,6 @@ description = "Ядро пайплайна asisay-video: детект сцен, 
 
 [dependencies]
 asisay-video-format = { workspace = true }
+image = { workspace = true }
+paddleocr_rs_onnx = { workspace = true }
 serde_json = { workspace = true }

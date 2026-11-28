@@ -131,6 +131,63 @@ impl FfmpegTools {
         })
     }
 
+    /// Извлечь один кадр на указанный момент времени (grayscale, полный
+    /// размер записи).
+    ///
+    /// `-ss` перед `-i` даёт **точный** кадр: ffmpeg ищет ближайший ключевой
+    /// кадр и декодирует до нужного момента. Проверено на эталонной записи:
+    /// кадр по времени `index / fps` совпадает с покадровым декодом
+    /// байт-в-байт.
+    pub fn grab_gray_frame(
+        &self,
+        video: &Path,
+        time: f64,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, PipelineError> {
+        let output = Command::new(&self.ffmpeg)
+            .args(["-v", "error", "-nostdin", "-ss"])
+            .arg(format!("{time:.6}"))
+            .arg("-i")
+            .arg(video)
+            .args([
+                "-frames:v",
+                "1",
+                "-map",
+                "0:v:0",
+                "-an",
+                "-sn",
+                "-pix_fmt",
+                "gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .map_err(|e| {
+                PipelineError::Io(format!(
+                    "не удалось запустить ffmpeg ({}): {e}",
+                    self.ffmpeg.display()
+                ))
+            })?;
+
+        if !output.status.success() {
+            return Err(PipelineError::Io(format!(
+                "ffmpeg не отдал кадр на {time:.3} с: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
+        }
+
+        let expected = (width as usize) * (height as usize);
+        if output.stdout.len() < expected {
+            return Err(PipelineError::Io(format!(
+                "кадр на {time:.3} с короче ожидаемого: {} из {expected} байт",
+                output.stdout.len()
+            )));
+        }
+        Ok(output.stdout[..expected].to_vec())
+    }
+
     /// Открыть поток уменьшенных grayscale-кадров.
     ///
     /// Кадры идут подряд, каждый — `width * height` байт.

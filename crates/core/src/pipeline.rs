@@ -19,6 +19,7 @@ use std::path::Path;
 
 use asisay_video_format::{PipelineMeta, Scene, Transcript};
 
+use crate::frame::FrameParams;
 use crate::scene::{DetectParams, FfmpegTools};
 use crate::{PipelineError, PipelineSummary, Stage};
 
@@ -27,12 +28,15 @@ use crate::{PipelineError, PipelineSummary, Stage};
 pub struct RunParams {
     /// Параметры детекта сцен.
     pub detect: DetectParams,
+    /// Параметры извлечения кадров и OCR.
+    pub frame: FrameParams,
 }
 
 impl Default for RunParams {
     fn default() -> Self {
         Self {
             detect: DetectParams::default(),
+            frame: FrameParams::default(),
         }
     }
 }
@@ -55,6 +59,9 @@ pub fn run(
     let mut scenes: Vec<Scene> = Vec::new();
     let transcript = Transcript::default();
     let mut detect_stats: Option<(u64, u64, u64)> = None;
+    // Номера опорных кадров: из слоя детекта или из метаданных прошлого
+    // прогона — слой кадров должен пересобираться отдельно (REQ-00009).
+    let mut reference_indices: Vec<u64> = Vec::new();
 
     for stage in stages {
         match stage {
@@ -65,13 +72,50 @@ pub fn run(
                     result.frames_above_threshold,
                     result.scroll_candidates,
                 ));
+                reference_indices = result.reference_indices.clone();
                 scenes = result.scenes;
                 write_scenes(out, &scenes)?;
             }
             Stage::FramesAndOcr => {
-                return Err(PipelineError::NotImplemented(
-                    "кадры + OCR (REQ-00005)",
-                ));
+                if reference_indices.is_empty() {
+                    reference_indices = read_reference_indices(out)?;
+                }
+                if reference_indices.is_empty() {
+                    return Err(PipelineError::Invalid(
+                        "неизвестны опорные кадры сцен: сначала выполни слой детекта \
+                         (--stages scene)"
+                            .into(),
+                    ));
+                }
+                // Сцены берутся из файла: слой кадров пересобирается отдельно
+                // от детекта (REQ-00009).
+                if scenes.is_empty() {
+                    scenes = read_scenes(out)?;
+                }
+                let meta = tools.probe(video)?;
+                crate::frame::extract::extract_scene_frames(
+                    video,
+                    &reference_indices,
+                    meta.fps,
+                    meta.width,
+                    meta.height,
+                    &out.join("frames"),
+                    tools,
+                    &params.frame,
+                )?;
+
+                // OCR — локально, на моделях из конфигурации.
+                let models = crate::frame::ocr::ensure_models(&crate::frame::ocr::models_dir())?;
+                let engine = models.engine()?;
+                let mut texts = recognize_all(
+                    &engine,
+                    &out.join("frames"),
+                    scenes.len(),
+                )?;
+                for (scene, text) in scenes.iter_mut().zip(texts.drain(..)) {
+                    scene.ocr_text = text;
+                }
+                write_scenes(out, &scenes)?;
             }
             Stage::Asr => {
                 return Err(PipelineError::NotImplemented(
@@ -85,15 +129,19 @@ pub fn run(
                 return Err(PipelineError::NotImplemented("индекс (REQ-00008)"));
             }
         }
+
+        // Метаданные пишутся после каждого слоя: если следующий слой
+        // упадёт, состояние уже сохранено и слой можно пересобрать отдельно
+        // (REQ-00009).
+        write_state(
+            out,
+            params,
+            detect_stats,
+            &reference_indices,
+        )?;
     }
 
-    let mut meta = build_meta(&params.detect);
-    if let Some((total, above, scroll)) = detect_stats {
-        meta.params.insert("detect.frames_total".into(), total.to_string());
-        meta.params.insert("detect.frames_above_threshold".into(), above.to_string());
-        meta.params.insert("detect.scroll_candidates".into(), scroll.to_string());
-    }
-    write_meta(out, &meta)?;
+    let meta = read_meta(out);
     write_transcript(out, &transcript)?;
 
     Ok(PipelineSummary {
@@ -101,6 +149,101 @@ pub fn run(
         utterances: transcript.utterances.len(),
         pipeline_version: meta.pipeline_version,
     })
+}
+
+/// Распознать текст на всех кадрах сцен — параллельно по кадрам.
+///
+/// Кадры независимы, а движок внутри распознаёт блоки сам (пул сессий
+/// ONNX Runtime), поэтому параллелизм по кадрам и по блокам не смешивается:
+/// каждый кадр обрабатывается целиком в своём потоке.
+fn recognize_all(
+    engine: &paddleocr_rs_onnx::OcrEngine,
+    frames_dir: &Path,
+    count: usize,
+) -> Result<Vec<String>, PipelineError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    let results: Mutex<Vec<Option<String>>> = Mutex::new((0..count).map(|_| None).collect());
+    let errors: Mutex<Vec<PipelineError>> = Mutex::new(Vec::new());
+    let next = AtomicUsize::new(0);
+    let threads = crate::frame::extract::thread_count(count);
+
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let position = next.fetch_add(1, Ordering::Relaxed);
+                    if position >= count {
+                        break;
+                    }
+                    let path = frames_dir.join(format!("s{:03}.png", position + 1));
+                    match crate::frame::ocr::recognize(engine, &path) {
+                        Ok(blocks) => {
+                            let text = crate::frame::ocr::blocks_to_text(&blocks);
+                            results.lock().expect("счётчик результатов")[position] = Some(text);
+                        }
+                        Err(error) => {
+                            errors.lock().expect("счётчик ошибок").push(error);
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(error) = errors.into_inner().expect("счётчик ошибок").into_iter().next() {
+        return Err(error);
+    }
+    Ok(results
+        .into_inner()
+        .expect("счётчик результатов")
+        .into_iter()
+        .map(|text| text.unwrap_or_default())
+        .collect())
+}
+
+/// Записать состояние прогона в `meta.json`.
+///
+/// Пишется после каждого слоя: если следующий слой упадёт, состояние уже
+/// сохранено и слой можно пересобрать отдельно (REQ-00009).
+fn write_state(
+    out: &Path,
+    params: &RunParams,
+    detect_stats: Option<(u64, u64, u64)>,
+    reference_indices: &[u64],
+) -> Result<(), PipelineError> {
+    let mut meta = build_meta(&params.detect);
+    if let Some((total, above, scroll)) = detect_stats {
+        meta.params.insert("detect.frames_total".into(), total.to_string());
+        meta.params
+            .insert("detect.frames_above_threshold".into(), above.to_string());
+        meta.params
+            .insert("detect.scroll_candidates".into(), scroll.to_string());
+    }
+    if !reference_indices.is_empty() {
+        // Номера опорных кадров — по ним слой кадров пересобирается отдельно
+        // (REQ-00009).
+        if let Ok(json) = serde_json::to_string(reference_indices) {
+            meta.params
+                .insert("detect.reference_indices".into(), json);
+        }
+    }
+    meta.params
+        .insert("frame.upscale".into(), params.frame.upscale.to_string());
+    meta.params
+        .insert("frame.binarize".into(), params.frame.binarize.to_string());
+    meta.params.insert(
+        "frame.ocr_engine".into(),
+        params.frame.ocr_engine.to_string(),
+    );
+    meta.params.insert(
+        "frame.binarize_radius".into(),
+        params.frame.binarize_radius.to_string(),
+    );
+    meta.params
+        .insert("frame.binarize_k".into(), params.frame.binarize_k.to_string());
+    write_meta(out, &meta)
 }
 
 /// Метаданные представления: версия пайплайна и параметры слоёв.
@@ -188,6 +331,28 @@ pub fn write_transcript(out: &Path, transcript: &Transcript) -> Result<(), Pipel
         .map_err(|e| PipelineError::Io(format!("сериализация транскрипта: {e}")))?;
     fs::write(path, json)?;
     Ok(())
+}
+
+/// Прочитать метаданные из `meta.json` (пустые, если файла нет).
+pub fn read_meta(out: &Path) -> PipelineMeta {
+    let path = out.join("meta.json");
+    let Ok(content) = fs::read_to_string(path) else {
+        return PipelineMeta::default();
+    };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+/// Прочитать номера опорных кадров сцен из метаданных.
+///
+/// Нужно для пересборки слоя кадров отдельно от детекта (REQ-00009).
+pub fn read_reference_indices(out: &Path) -> Result<Vec<u64>, PipelineError> {
+    let meta = read_meta(out);
+    let Some(raw) = meta.params.get("detect.reference_indices") else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(raw).map_err(|e| {
+        PipelineError::Invalid(format!("не разобран список опорных кадров: {e}"))
+    })
 }
 
 /// Записать метаданные в `meta.json`.

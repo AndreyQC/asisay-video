@@ -155,14 +155,20 @@ mod tests {
     fn run_reports_not_implemented_stage() {
         let dir = std::env::temp_dir().join(format!("asisay-run-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let err = run(
-            Path::new("video.mp4"),
-            &dir,
-            &[Stage::FramesAndOcr],
-        )
-        .expect_err("слой не готов");
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::Asr]).expect_err("слой не готов");
         assert!(matches!(err, PipelineError::NotImplemented(_)));
-        assert!(err.to_string().contains("REQ-00005"));
+        assert!(err.to_string().contains("REQ-00006"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn frame_stage_requires_scene_layer() {
+        let dir = std::env::temp_dir().join(format!("asisay-frame-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // Слой кадров опирается на опорные кадры сцен — без детекта их нет.
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::FramesAndOcr])
+            .expect_err("нужен слой детекта");
+        assert!(err.to_string().contains("слой детекта"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

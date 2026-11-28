@@ -284,17 +284,6 @@ mod tests {
         vec![value; W * H]
     }
 
-    /// Кадр с блоком `size`×`size` в левом верхнем углу.
-    fn with_block(value: u8, size: usize) -> Vec<u8> {
-        let mut f = flat(value);
-        for y in 0..size {
-            for x in 0..size {
-                f[y * W + x] = value;
-            }
-        }
-        f
-    }
-
     /// Кадр с «курсором» — маленьким блоком 5×5 (после уменьшения кадра).
     fn cursor_frame(pos: usize) -> Vec<u8> {
         let mut f = flat(10);

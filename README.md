@@ -31,6 +31,19 @@ Handoff для новой сессии по реализации — в маст
 [REQUIREMENT_CONVENTION.md](harness-ulid:01M7Q3EX6YFPYGGSD87TNFTVQB@personal-tasks)
 §8); в задаче реализации и в MR обязательна ссылка на REQ.
 
+## Модели OCR
+
+Пайплайн работает офлайн (REQ-00011): модели лежат локально, путь задаётся
+переменной `ASISAY_OCR_MODELS` (по умолчанию `models/ocr`). Скачать:
+
+```powershell
+pwsh scripts/fetch_ocr_models.ps1
+```
+
+Модели — PP-OCRv5 (PaddlePaddle, Apache-2.0): детекция `ppocrv5_mobile_det`
+и распознавание `cyrillic_PP-OCRv5_mobile_rec` — кириллическая, в
+китайских моделях (`ch_*`) русского текста нет.
+
 ## Планируемая структура
 
 ```
@@ -40,6 +53,7 @@ asisay-video/
 │   ├── core/           # ядро: декод, детект, кадры, OCR, ASR, join, индекс
 │   ├── cli/            # бинарник CLI (headless)
 │   └── format/         # форматы артефактов
+├── scripts/            # служебные скрипты (скачивание моделей)
 └── apps/
     └── ui/             # бинарник Tauri (src-tauri/)
 ```
@@ -61,3 +75,11 @@ master](harness-ulid:01M8EJH0JECMXNPSF5HFNASFSQ@personal-tasks).
   `crates/cli` (бинарник `asisay-video`: `run`, `search`, `stages`,
   `version`, `help`). `cargo build` и `cargo test` (13 тестов) — зелёные.
   Следующий шаг — `apps/ui` (Tauri) и реализация слоёв по очереди.
+- 28.11 — **инкремент 2: детект сцен** (REQ-00004) — декод FFmpeg, маска
+  различия, эрозия, крупные компоненты, гистерезис по времени, отсечение
+  прокрутки. Эталон: 121 сцена за 40 с.
+- 28.11 — **инкремент 3: кадры + OCR** (REQ-00005) — извлечение кадра сцены
+  в полном разрешении, апскейл 3× (`lanczos`), бинаризация локальным
+  адаптивным порогом Сауволы (ширина переходной зоны подобрана замером
+  качества OCR), инверсия тёмных тем; OCR — `paddleocr_rs_onnx` с
+  кириллической моделью PP-OCRv5, текст пишется в `scenes.jsonl`.

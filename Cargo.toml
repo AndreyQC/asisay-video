@@ -6,12 +6,18 @@ members = ["crates/core", "crates/format", "crates/cli"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.75"
+# OCR-движок требует Rust 1.92 (paddleocr_rs_onnx → ort 2.0).
+rust-version = "1.92"
 
 [workspace.dependencies]
 asisay-video-format = { path = "crates/format" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Растровая обработка кадров: grayscale-буфер, апскейл lanczos, запись PNG.
+# Только PNG — без кодеков и без внешних зависимостей.
+image = { version = "0.25", default-features = false, features = ["png"] }
+# OCR: PaddleOCR в ONNX — только локальные модели, без внешних DLL и без сети.
+paddleocr_rs_onnx = "0.2.8"
 
 [profile.release]
 opt-level = 3

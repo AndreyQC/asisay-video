@@ -122,6 +122,9 @@ pub struct DetectResult {
     /// Опорный (уменьшенный grayscale) кадр каждой сцены — для проверки
     /// границ глазами.
     pub reference_frames: Vec<Vec<u8>>,
+    /// Номер кадра в исходном видео для каждой сцены — по нему слой кадров
+    /// достаёт полноразмерный PNG (REQ-00005).
+    pub reference_indices: Vec<u64>,
 }
 
 /// Каталог для дампа опорных кадров сцен (переменная окружения).
@@ -170,12 +173,16 @@ pub fn detect_with_tools(
     // Опорный кадр каждой сцены: первый кадр сцены — для первой,
     // кадр подтверждения — для последующих (он уже устойчив).
     let mut scene_frames: Vec<Vec<u8>> = Vec::new();
+    // Номер опорного кадра каждой сцены в исходном видео: слой кадров
+    // достаёт по нему полноразмерный PNG (REQ-00005).
+    let mut scene_indices: Vec<u64> = Vec::new();
 
     while reader.next_frame(&mut frame).map_err(PipelineError::from)? {
         let time = frames_total as f64 / meta.fps;
         let confirmed = detector.push_frame(time, &frame);
         if confirmed.is_some() || scene_frames.is_empty() {
             scene_frames.push(frame.clone());
+            scene_indices.push(frames_total);
         }
         frames_total += 1;
     }
@@ -211,6 +218,7 @@ pub fn detect_with_tools(
         scroll_candidates: detector.scroll_candidates(),
         frames_total,
         reference_frames: scene_frames,
+        reference_indices: scene_indices,
     })
 }
 
