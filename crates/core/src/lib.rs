@@ -11,6 +11,7 @@ pub mod asr;
 pub mod frame;
 pub mod index;
 pub mod join;
+pub mod pipeline;
 pub mod scene;
 
 pub use asisay_video_format as format;
@@ -109,12 +110,21 @@ pub struct PipelineSummary {
 
 /// Запуск пайплайна по видеозаписи.
 ///
-/// Реализация слоёв — по мере готовности; сейчас доступен только каркас
-/// (задача реализации `20261128_558`).
-pub fn run(_video: &Path, _stages: &[Stage]) -> Result<PipelineSummary, PipelineError> {
-    Err(PipelineError::NotImplemented(
-        "пайплайн в разработке (задача 20261128_558)",
-    ))
+/// Слои выполняются по порядку; каждый записывает свой артефакт в каталог
+/// результата. Реализованы слои детекта сцен (REQ-00004); остальные
+/// возвращают `NotImplemented` с указанием требования.
+pub fn run(
+    video: &Path,
+    out: &Path,
+    stages: &[Stage],
+) -> Result<PipelineSummary, PipelineError> {
+    pipeline::run(
+        video,
+        out,
+        stages,
+        &pipeline::RunParams::default(),
+        &scene::FfmpegTools::from_env(),
+    )
 }
 
 #[cfg(test)]
@@ -142,9 +152,17 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_not_implemented() {
-        let err = run(Path::new("video.mp4"), &Stage::ALL).expect_err("слой не готов");
+    fn run_reports_not_implemented_stage() {
+        let dir = std::env::temp_dir().join(format!("asisay-run-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let err = run(
+            Path::new("video.mp4"),
+            &dir,
+            &[Stage::FramesAndOcr],
+        )
+        .expect_err("слой не готов");
         assert!(matches!(err, PipelineError::NotImplemented(_)));
-        assert!(err.to_string().contains("20261128_558"));
+        assert!(err.to_string().contains("REQ-00005"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

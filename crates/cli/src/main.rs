@@ -27,15 +27,19 @@ asisay-video — компактное, поисковое представлен
 
 ОПЦИИ run:
     --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
+    --stages <СПИСОК>     Слои пайплайна через запятую: scene, frame, asr,
+                           join, index (по умолчанию все).
 
 РЕЗУЛЬТАТ run:
     <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
     <DIR>/transcript.json  Реплики: время, спикер, текст.
     <DIR>/frames/*.png     Кадры-скриншоты сцен.
     <DIR>/index.db         Полнотекстовый индекс (SQLite FTS5).
+    <DIR>/meta.json        Версия пайплайна и параметры слоёв.
 
 ПРИМЕРЫ:
     asisay-video run meeting.mp4 --out ./out
+    asisay-video run meeting.mp4 --out ./out --stages scene
     asisay-video search \"XLSX\" --out ./out
 ";
 
@@ -77,10 +81,11 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `run <VIDEO> [--out DIR]`
+/// `run <VIDEO> [--out DIR] [--stages LIST]`
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut video: Option<PathBuf> = None;
     let mut out = PathBuf::from("asisay-video-out");
+    let mut stages: Option<Vec<Stage>> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -91,6 +96,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "--out требует значения".to_string())?;
                 out = PathBuf::from(value);
+            }
+            "--stages" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--stages требует значения".to_string())?;
+                stages = Some(parse_stages(value)?);
             }
             other if other.starts_with('-') => {
                 return Err(format!("неизвестная опция: {other}"));
@@ -110,7 +122,9 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         return Err(format!("файл не найден: {}", video.display()));
     }
 
-    match asisay_video_core::run(&video, &Stage::ALL) {
+    let stages = stages.unwrap_or_else(|| Stage::ALL.to_vec());
+
+    match asisay_video_core::run(&video, &out, &stages) {
         Ok(summary) => {
             println!(
                 "готово: {} сцен, {} реплик (pipeline {})",
@@ -121,6 +135,30 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         }
         Err(err) => Err(err.to_string()),
     }
+}
+
+/// Разобрать список слоёв: `scene,frame` → слои пайплайна.
+fn parse_stages(value: &str) -> Result<Vec<Stage>, String> {
+    let mut stages = Vec::new();
+    for name in value.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let stage = match name {
+            "scene" => Stage::SceneDetect,
+            "frame" => Stage::FramesAndOcr,
+            "asr" => Stage::Asr,
+            "join" => Stage::Join,
+            "index" => Stage::Index,
+            other => return Err(format!("неизвестный слой: {other}")),
+        };
+        stages.push(stage);
+    }
+    if stages.is_empty() {
+        return Err("--stages: пустой список".to_string());
+    }
+    Ok(stages)
 }
 
 /// `search <QUERY> [--out DIR]`

@@ -4,3 +4,7 @@
 *.ilk
 .DS_Store
 Thumbs.db
+
+# локальные артефакты калибровки и отладочные дампы
+/probe_out
+/.probe
