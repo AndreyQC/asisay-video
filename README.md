@@ -18,6 +18,9 @@
 asisay-video](harness-ulid:01M8BX6YDHDVHG7HKYSXBYSJGX@personal-tasks) —
 12 пунктов, все `approved` (утверждены владельцем 27.11).
 
+Handoff для новой сессии по реализации — в мастере:
+[handoff_impl_asisay-video.md](harness-ulid:01M8GWD76PFCZJV4V0FD2TQKKX@personal-tasks).
+
 Ключевые из них: CLI (REQ-00001), UI (REQ-00002), Rust + Tauri и два
 бинарника (REQ-00003), детект сцен (REQ-00004), кадры + OCR (REQ-00005),
 транскрипция (REQ-00006), join и представление (REQ-00007), поиск
