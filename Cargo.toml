@@ -18,6 +18,10 @@ serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 # OCR: PaddleOCR в ONNX — только локальные модели, без внешних DLL и без сети.
 paddleocr_rs_onnx = "0.2.8"
+# ASR + диаризация: sherpa-onnx (Whisper, silero VAD, speaker embeddings).
+# Нативная часть — общая (DLL): статическая либа тянет за собой вторую копию
+# ONNX Runtime и конфликтует с ort из OCR-крейта при линковке.
+sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared"] }
 
 [profile.release]
 opt-level = 3

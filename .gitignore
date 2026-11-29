@@ -9,6 +9,10 @@ Thumbs.db
 /probe_out
 /.probe
 
-# модели OCR — локальные файлы, в git не попадают (путь в конфигурации:
-# ASISAY_OCR_MODELS, по умолчанию models/ocr)
+# модели OCR и ASR — локальные файлы, в git не попадают (пути в конфигурации:
+# ASISAY_OCR_MODELS, ASISAY_ASR_MODELS; по умолчанию models/ocr, models/asr)
 /models
+
+# архив нативной библиотеки sherpa-onnx (собирается из локальной копии:
+# SHERPA_ONNX_ARCHIVE_DIR)
+/.cache

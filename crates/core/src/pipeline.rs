@@ -19,17 +19,20 @@ use std::path::Path;
 
 use asisay_video_format::{PipelineMeta, Scene, Transcript};
 
+use crate::asr::AsrParams;
 use crate::frame::FrameParams;
 use crate::scene::{DetectParams, FfmpegTools};
 use crate::{PipelineError, PipelineSummary, Stage};
 
 /// Параметры прогона пайплайна.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RunParams {
     /// Параметры детекта сцен.
     pub detect: DetectParams,
     /// Параметры извлечения кадров и OCR.
     pub frame: FrameParams,
+    /// Параметры распознавания речи и диаризации.
+    pub asr: AsrParams,
 }
 
 impl Default for RunParams {
@@ -37,6 +40,7 @@ impl Default for RunParams {
         Self {
             detect: DetectParams::default(),
             frame: FrameParams::default(),
+            asr: AsrParams::default(),
         }
     }
 }
@@ -57,7 +61,7 @@ pub fn run(
     fs::create_dir_all(out.join("frames"))?;
 
     let mut scenes: Vec<Scene> = Vec::new();
-    let transcript = Transcript::default();
+    let mut transcript = Transcript::default();
     let mut detect_stats: Option<(u64, u64, u64)> = None;
     // Номера опорных кадров: из слоя детекта или из метаданных прошлого
     // прогона — слой кадров должен пересобираться отдельно (REQ-00009).
@@ -118,9 +122,11 @@ pub fn run(
                 write_scenes(out, &scenes)?;
             }
             Stage::Asr => {
-                return Err(PipelineError::NotImplemented(
-                    "ASR + диаризация (REQ-00006, REQ-00010)",
-                ));
+                // Транскрипт генерируется пайплайном: декод аудио, VAD,
+                // распознавание и диаризация — один прогон (REQ-00006,
+                // REQ-00010).
+                transcript = crate::asr::transcribe(video, &params.asr, tools)?;
+                write_transcript(out, &transcript)?;
             }
             Stage::Join => {
                 return Err(PipelineError::NotImplemented("join (REQ-00007)"));
@@ -243,6 +249,44 @@ fn write_state(
     );
     meta.params
         .insert("frame.binarize_k".into(), params.frame.binarize_k.to_string());
+
+    // ASR: модель и параметры — по ним результат воспроизводим (REQ-00009).
+    meta.models.insert("asr".into(), params.asr.model.clone());
+    meta.models.insert("vad".into(), "silero_vad".into());
+    meta.models.insert("speaker".into(), "3dspeaker".into());
+    meta.params
+        .insert("asr.language".into(), params.asr.language.clone());
+    meta.params.insert("asr.task".into(), params.asr.task.clone());
+    meta.params
+        .insert("asr.num_threads".into(), params.asr.num_threads.to_string());
+    meta.params
+        .insert("asr.diarize".into(), params.asr.diarize.to_string());
+    meta.params
+        .insert("asr.prompt".into(), params.asr.initial_prompt.clone());
+    meta.params.insert(
+        "asr.vad_threshold".into(),
+        params.asr.vad_threshold.to_string(),
+    );
+    meta.params.insert(
+        "asr.vad_min_silence_ms".into(),
+        params.asr.vad_min_silence_ms.to_string(),
+    );
+    meta.params.insert(
+        "asr.speaker_threshold".into(),
+        params.asr.speaker_threshold.to_string(),
+    );
+    meta.params.insert(
+        "asr.speaker_window_s".into(),
+        params.asr.speaker_window_s.to_string(),
+    );
+    meta.params.insert(
+        "asr.vad_min_speech_ms".into(),
+        params.asr.vad_min_speech_ms.to_string(),
+    );
+    meta.params.insert(
+        "asr.vad_max_speech_s".into(),
+        params.asr.vad_max_speech_s.to_string(),
+    );
     write_meta(out, &meta)
 }
 

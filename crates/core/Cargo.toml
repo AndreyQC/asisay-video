@@ -9,4 +9,5 @@ description = "Ядро пайплайна asisay-video: детект сцен, 
 asisay-video-format = { workspace = true }
 image = { workspace = true }
 paddleocr_rs_onnx = { workspace = true }
+sherpa-onnx = { workspace = true }
 serde_json = { workspace = true }

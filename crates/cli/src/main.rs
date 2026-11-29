@@ -29,6 +29,16 @@ asisay-video — компактное, поисковое представлен
     --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
     --stages <СПИСОК>     Слои пайплайна через запятую: scene, frame, asr,
                            join, index (по умолчанию все).
+    --asr-prompt <ТЕРМИНЫ> Термины домена для распознавания: XLSX|CSV|PicOS.
+                           Нормализуют написание сокращений в тексте.
+    --asr-model <ИМЯ>      Модель распознавания (по умолчанию large-v3-turbo).
+    --asr-language <КОД>   Язык распознавания (по умолчанию ru; пусто — авто).
+    --asr-models <DIR>     Каталог моделей ASR (по умолчанию models/asr).
+    --asr-speaker-threshold <N>  Порог сходства голосов для диаризации,
+                           0..1 (по умолчанию 0.45).
+    --asr-speaker-window <С>  Окно эмбеддинга голоса, с (по умолчанию 2).
+    --asr-speaker-hop <С>   Шаг окна эмбеддинга, с (по умолчанию 1).
+    --threads <N>          Потоков распознавания (по умолчанию — по ядрам).
 
 РЕЗУЛЬТАТ run:
     <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
@@ -81,11 +91,12 @@ fn dispatch(args: &[String]) -> Result<(), String> {
     }
 }
 
-/// `run <VIDEO> [--out DIR] [--stages LIST]`
+/// `run <VIDEO> [--out DIR] [--stages LIST] [--asr-prompt TERMS] ...`
 fn cmd_run(args: &[String]) -> Result<(), String> {
     let mut video: Option<PathBuf> = None;
     let mut out = PathBuf::from("asisay-video-out");
     let mut stages: Option<Vec<Stage>> = None;
+    let mut params = asisay_video_core::pipeline::RunParams::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -103,6 +114,86 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "--stages требует значения".to_string())?;
                 stages = Some(parse_stages(value)?);
+            }
+            "--asr-prompt" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-prompt требует значения".to_string())?;
+                params.asr.initial_prompt = value.clone();
+            }
+            "--asr-model" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-model требует значения".to_string())?;
+                params.asr.model = value.clone();
+            }
+            "--asr-language" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-language требует значения".to_string())?;
+                params.asr.language = value.clone();
+            }
+            "--asr-models" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-models требует значения".to_string())?;
+                params.asr.models_dir = PathBuf::from(value);
+            }
+            "--asr-speaker-threshold" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-threshold требует значения".to_string())?;
+                let threshold: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-threshold: не число: {value}"))?;
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err("--asr-speaker-threshold: должно быть от 0 до 1".to_string());
+                }
+                params.asr.speaker_threshold = threshold;
+            }
+            "--asr-speaker-window" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-window требует значения".to_string())?;
+                let window: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-window: не число: {value}"))?;
+                if window <= 0.0 {
+                    return Err("--asr-speaker-window: должно быть больше 0".to_string());
+                }
+                params.asr.speaker_window_s = window;
+            }
+            "--asr-speaker-hop" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-hop требует значения".to_string())?;
+                let hop: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-hop: не число: {value}"))?;
+                if hop <= 0.0 {
+                    return Err("--asr-speaker-hop: должно быть больше 0".to_string());
+                }
+                params.asr.speaker_hop_s = hop;
+            }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--threads требует значения".to_string())?;
+                let count: i32 = value
+                    .parse()
+                    .map_err(|_| format!("--threads: не число: {value}"))?;
+                if count < 1 {
+                    return Err("--threads: должно быть не меньше 1".to_string());
+                }
+                params.asr.num_threads = count;
             }
             other if other.starts_with('-') => {
                 return Err(format!("неизвестная опция: {other}"));
@@ -124,7 +215,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let stages = stages.unwrap_or_else(|| Stage::ALL.to_vec());
 
-    match asisay_video_core::run(&video, &out, &stages) {
+    match asisay_video_core::run_with_params(
+        &video,
+        &out,
+        &stages,
+        &params,
+        &asisay_video_core::scene::FfmpegTools::from_env(),
+    ) {
         Ok(summary) => {
             println!(
                 "готово: {} сцен, {} реплик (pipeline {})",

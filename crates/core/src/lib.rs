@@ -111,20 +111,35 @@ pub struct PipelineSummary {
 /// Запуск пайплайна по видеозаписи.
 ///
 /// Слои выполняются по порядку; каждый записывает свой артефакт в каталог
-/// результата. Реализованы слои детекта сцен (REQ-00004); остальные
-/// возвращают `NotImplemented` с указанием требования.
+/// результата. Реализованы слои детекта сцен (REQ-00004), кадров и OCR
+/// (REQ-00005), распознавания речи и диаризации (REQ-00006, REQ-00010);
+/// остальные возвращают `NotImplemented` с указанием требования.
 pub fn run(
     video: &Path,
     out: &Path,
     stages: &[Stage],
 ) -> Result<PipelineSummary, PipelineError> {
-    pipeline::run(
+    run_with_params(
         video,
         out,
         stages,
         &pipeline::RunParams::default(),
         &scene::FfmpegTools::from_env(),
     )
+}
+
+/// Запуск пайплайна с явными параметрами слоёв.
+///
+/// CLI и UI вызывают одну и ту же функцию (REQ-00002): различаются только
+/// параметры.
+pub fn run_with_params(
+    video: &Path,
+    out: &Path,
+    stages: &[Stage],
+    params: &pipeline::RunParams,
+    tools: &scene::FfmpegTools,
+) -> Result<PipelineSummary, PipelineError> {
+    pipeline::run(video, out, stages, params, tools)
 }
 
 #[cfg(test)]
@@ -155,9 +170,21 @@ mod tests {
     fn run_reports_not_implemented_stage() {
         let dir = std::env::temp_dir().join(format!("asisay-run-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let err = run(Path::new("video.mp4"), &dir, &[Stage::Asr]).expect_err("слой не готов");
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::Join]).expect_err("слой не готов");
         assert!(matches!(err, PipelineError::NotImplemented(_)));
-        assert!(err.to_string().contains("REQ-00006"));
+        assert!(err.to_string().contains("REQ-00007"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asr_stage_is_implemented_and_asks_for_models() {
+        let dir = std::env::temp_dir().join(format!("asisay-asr-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::Asr]).expect_err("моделей нет");
+        assert!(
+            !matches!(err, PipelineError::NotImplemented(_)),
+            "слой ASR реализован: {err}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
