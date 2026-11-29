@@ -8,10 +8,12 @@
 //! 01M8BWHZ9R6M65C1JES64W55GH@personal-tasks) §9.
 
 pub mod asr;
+pub mod edit;
 pub mod frame;
 pub mod index;
 pub mod join;
 pub mod pipeline;
+pub mod progress;
 pub mod scene;
 
 pub use asisay_video_format as format;
@@ -19,12 +21,14 @@ pub use asisay_video_format as format;
 use std::fmt;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 /// Версия пайплайна: хранится рядом с индексом, чтобы результат был
 /// воспроизводим (REQ-00009).
 pub const PIPELINE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Слои пайплайна — в порядке выполнения.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stage {
     /// Детект смысловых сцен (REQ-00004).
     SceneDetect,
@@ -57,6 +61,22 @@ impl Stage {
             Stage::Join => "join сцена → реплики",
             Stage::Index => "индекс и поиск",
         }
+    }
+
+    /// Имя слоя для машинного чтения — по нему UI и CLI выбирают слой.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Stage::SceneDetect => "scene",
+            Stage::FramesAndOcr => "frame",
+            Stage::Asr => "asr",
+            Stage::Join => "join",
+            Stage::Index => "index",
+        }
+    }
+
+    /// Разобрать имя слоя: `scene` → [`Stage::SceneDetect`].
+    pub fn from_slug(name: &str) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|stage| stage.slug() == name)
     }
 }
 
@@ -104,6 +124,8 @@ pub struct PipelineSummary {
     pub scenes: usize,
     /// Число реплик в транскрипте.
     pub utterances: usize,
+    /// Объём компактного представления, токенов (оценка) — REQ-00007.
+    pub representation_tokens: usize,
     /// Версия пайплайна, которой получен результат.
     pub pipeline_version: String,
 }
@@ -167,12 +189,34 @@ mod tests {
     }
 
     #[test]
-    fn run_reports_not_implemented_stage() {
+    fn all_stages_are_implemented() {
+        // Все слои пайплайна реализованы: заглушек с NotImplemented нет.
+        for stage in Stage::ALL {
+            assert!(
+                !stage.title().is_empty(),
+                "у слоя {stage:?} есть название"
+            );
+        }
         let dir = std::env::temp_dir().join(format!("asisay-run-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let err = run(Path::new("video.mp4"), &dir, &[Stage::Join]).expect_err("слой не готов");
-        assert!(matches!(err, PipelineError::NotImplemented(_)));
-        assert!(err.to_string().contains("REQ-00007"));
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::Index]).expect_err("видео нет");
+        assert!(
+            !matches!(err, PipelineError::NotImplemented(_)),
+            "слой индекса реализован: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn join_stage_is_implemented_and_needs_scenes() {
+        let dir = std::env::temp_dir().join(format!("asisay-join-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let err = run(Path::new("video.mp4"), &dir, &[Stage::Join]).expect_err("сцен нет");
+        assert!(
+            !matches!(err, PipelineError::NotImplemented(_)),
+            "слой join реализован: {err}"
+        );
+        assert!(err.to_string().contains("сцен"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

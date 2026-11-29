@@ -317,14 +317,18 @@ pub fn trim_repetition(text: &str) -> String {
 }
 
 /// Распознавание речи видеозаписи: транскрипт с таймкодами и спикерами.
+///
+/// `sink` — необязательный колбэк прогресса: UI показывает, сколько кусков
+/// речи уже распознано (REQ-00002).
 pub fn transcribe(
     video: &Path,
     params: &AsrParams,
     tools: &FfmpegTools,
+    sink: Option<&crate::progress::ProgressSink>,
 ) -> Result<Transcript, PipelineError> {
     let models = models::ensure_models(&params.models_dir)?;
     let samples = audio::decode(video, tools)?;
-    transcribe_samples(&samples, params, &models)
+    transcribe_samples(&samples, params, &models, sink)
 }
 
 /// Распознавание по готовому аудио — тот же путь, что и у видеозаписи.
@@ -335,9 +339,10 @@ pub fn transcribe_samples(
     samples: &[f32],
     params: &AsrParams,
     models: &models::AsrModels,
+    sink: Option<&crate::progress::ProgressSink>,
 ) -> Result<Transcript, PipelineError> {
     let chunks = vad::segments(samples, params, &models.vad)?;
-    let texts = whisper::recognize_all(&chunks, params, models)?;
+    let texts = whisper::recognize_all(&chunks, params, models, sink)?;
 
     // Спикеры считаются всегда: REQ-00010 — диаризация обязательна.
     let speakers = if params.diarize {

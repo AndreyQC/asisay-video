@@ -21,6 +21,8 @@ use asisay_video_format::{PipelineMeta, Scene, Transcript};
 
 use crate::asr::AsrParams;
 use crate::frame::FrameParams;
+use crate::join::{JoinParams, JoinStats, Representation};
+use crate::progress::{emit, Progress, ProgressSink};
 use crate::scene::{DetectParams, FfmpegTools};
 use crate::{PipelineError, PipelineSummary, Stage};
 
@@ -33,6 +35,8 @@ pub struct RunParams {
     pub frame: FrameParams,
     /// Параметры распознавания речи и диаризации.
     pub asr: AsrParams,
+    /// Параметры join'а и сборки представления.
+    pub join: JoinParams,
 }
 
 impl Default for RunParams {
@@ -41,6 +45,7 @@ impl Default for RunParams {
             detect: DetectParams::default(),
             frame: FrameParams::default(),
             asr: AsrParams::default(),
+            join: JoinParams::default(),
         }
     }
 }
@@ -57,17 +62,37 @@ pub fn run(
     params: &RunParams,
     tools: &FfmpegTools,
 ) -> Result<PipelineSummary, PipelineError> {
+    run_with_progress(video, out, stages, params, tools, None)
+}
+
+/// Выполнить слои `stages` и сообщать о прогрессе.
+///
+/// Колбэк прогресса вызывается на границах слоёв и внутри них — по кадрам
+/// OCR и по кускам речи. UI показывает ход обработки по этапам (REQ-00002);
+/// CLI колбэк не передаёт.
+pub fn run_with_progress(
+    video: &Path,
+    out: &Path,
+    stages: &[Stage],
+    params: &RunParams,
+    tools: &FfmpegTools,
+    sink: Option<&ProgressSink>,
+) -> Result<PipelineSummary, PipelineError> {
     fs::create_dir_all(out)?;
     fs::create_dir_all(out.join("frames"))?;
 
     let mut scenes: Vec<Scene> = Vec::new();
     let mut transcript = Transcript::default();
     let mut detect_stats: Option<(u64, u64, u64)> = None;
+    let mut join_stats: Option<JoinStats> = None;
+    let mut representation_tokens: Option<usize> = None;
+    let mut index_built = false;
     // Номера опорных кадров: из слоя детекта или из метаданных прошлого
     // прогона — слой кадров должен пересобираться отдельно (REQ-00009).
     let mut reference_indices: Vec<u64> = Vec::new();
 
     for stage in stages {
+        report(sink, Progress::started(*stage, stage.title()));
         match stage {
             Stage::SceneDetect => {
                 let result = crate::scene::detect_with_tools(video, &params.detect, tools)?;
@@ -115,6 +140,7 @@ pub fn run(
                     &engine,
                     &out.join("frames"),
                     scenes.len(),
+                    sink,
                 )?;
                 for (scene, text) in scenes.iter_mut().zip(texts.drain(..)) {
                     scene.ocr_text = text;
@@ -125,16 +151,56 @@ pub fn run(
                 // Транскрипт генерируется пайплайном: декод аудио, VAD,
                 // распознавание и диаризация — один прогон (REQ-00006,
                 // REQ-00010).
-                transcript = crate::asr::transcribe(video, &params.asr, tools)?;
+                transcript = crate::asr::transcribe(video, &params.asr, tools, sink)?;
                 write_transcript(out, &transcript)?;
             }
             Stage::Join => {
-                return Err(PipelineError::NotImplemented("join (REQ-00007)"));
+                // Сцены и транскрипт читаются из файлов: слой join
+                // пересобирается отдельно (REQ-00009).
+                if scenes.is_empty() {
+                    if !out.join("scenes.jsonl").exists() {
+                        return Err(PipelineError::Invalid(
+                            "нет сцен для join: сначала выполни слои детекта и кадров \
+                             (--stages scene,frame)"
+                                .into(),
+                        ));
+                    }
+                    scenes = read_scenes(out)?;
+                }
+                if scenes.is_empty() {
+                    return Err(PipelineError::Invalid(
+                        "нет сцен для join: сначала выполни слои детекта и кадров \
+                         (--stages scene,frame)"
+                            .into(),
+                    ));
+                }
+                if transcript.utterances.is_empty() {
+                    transcript = read_transcript(out)?;
+                }
+                let stats = crate::join::attach_utterances(&mut scenes, &transcript);
+                write_scenes(out, &scenes)?;
+                let representation =
+                    crate::join::build_representation(&scenes, &params.join);
+                write_representation(out, &representation)?;
+                join_stats = Some(stats);
+                representation_tokens = Some(representation.tokens);
             }
             Stage::Index => {
-                return Err(PipelineError::NotImplemented("индекс (REQ-00008)"));
+                // Индекс строится по сценам и транскрипту: слой поиска
+                // пересобирается отдельно (REQ-00009).
+                if scenes.is_empty() {
+                    scenes = read_scenes(out)?;
+                }
+                if transcript.utterances.is_empty() {
+                    transcript = read_transcript(out)?;
+                }
+                let meta = read_meta(out);
+                let index_path = out.join("index.db");
+                crate::index::build_index(&scenes, &transcript, &meta, &index_path)?;
+                index_built = true;
             }
         }
+        report(sink, Progress::finished(*stage, stage.title()));
 
         // Метаданные пишутся после каждого слоя: если следующий слой
         // упадёт, состояние уже сохранено и слой можно пересобрать отдельно
@@ -143,6 +209,9 @@ pub fn run(
             out,
             params,
             detect_stats,
+            join_stats.as_ref(),
+            representation_tokens,
+            index_built,
             &reference_indices,
         )?;
     }
@@ -153,8 +222,16 @@ pub fn run(
     Ok(PipelineSummary {
         scenes: scenes.len(),
         utterances: transcript.utterances.len(),
+        representation_tokens: representation_tokens.unwrap_or(0),
         pipeline_version: meta.pipeline_version,
     })
+}
+
+/// Сообщить о прогрессе, если колбэк задан.
+fn report(sink: Option<&ProgressSink>, progress: Progress) {
+    if let Some(sink) = sink {
+        emit(sink, progress);
+    }
 }
 
 /// Распознать текст на всех кадрах сцен — параллельно по кадрам.
@@ -166,6 +243,7 @@ fn recognize_all(
     engine: &paddleocr_rs_onnx::OcrEngine,
     frames_dir: &Path,
     count: usize,
+    sink: Option<&ProgressSink>,
 ) -> Result<Vec<String>, PipelineError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
@@ -174,6 +252,8 @@ fn recognize_all(
     let errors: Mutex<Vec<PipelineError>> = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
     let threads = crate::frame::extract::thread_count(count);
+    // Счётчик готовых кадров — по нему UI показывает ход OCR.
+    let done = AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
         for _ in 0..threads {
@@ -188,6 +268,16 @@ fn recognize_all(
                         Ok(blocks) => {
                             let text = crate::frame::ocr::blocks_to_text(&blocks);
                             results.lock().expect("счётчик результатов")[position] = Some(text);
+                            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            report(
+                                sink,
+                                Progress::step(
+                                    Stage::FramesAndOcr,
+                                    finished,
+                                    count,
+                                    "OCR кадра",
+                                ),
+                            );
                         }
                         Err(error) => {
                             errors.lock().expect("счётчик ошибок").push(error);
@@ -217,9 +307,24 @@ fn write_state(
     out: &Path,
     params: &RunParams,
     detect_stats: Option<(u64, u64, u64)>,
+    join_stats: Option<&JoinStats>,
+    representation_tokens: Option<usize>,
+    index_built: bool,
     reference_indices: &[u64],
 ) -> Result<(), PipelineError> {
-    let mut meta = build_meta(&params.detect);
+    // Метаданные дополняются, а не пересоздаются: пересборка одного слоя
+    // (например, join после правки сцен) не должна стирать статистику
+    // детекта и список опорных кадров — по ним слои пересобираются отдельно
+    // (REQ-00009).
+    let mut meta = read_meta(out);
+    if meta.pipeline_version.is_empty() {
+        meta = build_meta(&params.detect);
+    }
+    meta.params
+        .insert("detect.frame".into(), format!(
+            "{}x{}",
+            params.detect.frame_width, params.detect.frame_height
+        ));
     if let Some((total, above, scroll)) = detect_stats {
         meta.params.insert("detect.frames_total".into(), total.to_string());
         meta.params
@@ -287,6 +392,39 @@ fn write_state(
         "asr.vad_max_speech_s".into(),
         params.asr.vad_max_speech_s.to_string(),
     );
+
+    // Join: бюджет представления и итог привязки реплик (REQ-00007).
+    meta.params.insert(
+        "join.target_tokens".into(),
+        params.join.target_tokens.to_string(),
+    );
+    if let Some(stats) = join_stats {
+        meta.params
+            .insert("join.utterances".into(), stats.utterances.to_string());
+        meta.params
+            .insert("join.attached".into(), stats.attached.to_string());
+        meta.params.insert(
+            "join.silent_scenes".into(),
+            stats.silent_scenes.to_string(),
+        );
+        meta.params.insert(
+            "join.spanning_utterances".into(),
+            stats.spanning_utterances.to_string(),
+        );
+        meta.params.insert(
+            "join.orphan_utterances".into(),
+            stats.orphan_utterances.to_string(),
+        );
+    }
+    if let Some(tokens) = representation_tokens {
+        meta.params
+            .insert("join.representation_tokens".into(), tokens.to_string());
+    }
+    if index_built {
+        meta.params.insert("index.path".into(), "index.db".into());
+        meta.params
+            .insert("index.engine".into(), "sqlite_fts5".into());
+    }
     write_meta(out, &meta)
 }
 
@@ -377,6 +515,27 @@ pub fn write_transcript(out: &Path, transcript: &Transcript) -> Result<(), Pipel
     Ok(())
 }
 
+/// Прочитать транскрипт из `transcript.json` (пустой, если файла нет).
+pub fn read_transcript(out: &Path) -> Result<Transcript, PipelineError> {
+    let path = out.join("transcript.json");
+    if !path.exists() {
+        return Ok(Transcript::default());
+    }
+    let content = fs::read_to_string(&path)?;
+    serde_json::from_str(&content)
+        .map_err(|e| PipelineError::Io(format!("разбор транскрипта: {e}")))
+}
+
+/// Записать компактное представление в `representation.md` (REQ-00007).
+pub fn write_representation(
+    out: &Path,
+    representation: &Representation,
+) -> Result<(), PipelineError> {
+    let path = out.join("representation.md");
+    fs::write(path, &representation.text)?;
+    Ok(())
+}
+
 /// Прочитать метаданные из `meta.json` (пустые, если файла нет).
 pub fn read_meta(out: &Path) -> PipelineMeta {
     let path = out.join("meta.json");
@@ -397,6 +556,26 @@ pub fn read_reference_indices(out: &Path) -> Result<Vec<u64>, PipelineError> {
     serde_json::from_str(raw).map_err(|e| {
         PipelineError::Invalid(format!("не разобран список опорных кадров: {e}"))
     })
+}
+
+/// Пересобрать производные слои по готовому слою сцен.
+///
+/// Выполняются только join и индекс: декод видео, детект сцен, OCR и ASR не
+/// повторяются (REQ-00009). Используется после правки сцен в UI
+/// (REQ-00012): правка меняет слой сцен, а производные от него слои
+/// пересобираются.
+pub fn rebuild_derived(
+    out: &Path,
+    params: &RunParams,
+) -> Result<crate::PipelineSummary, PipelineError> {
+    let tools = crate::scene::FfmpegTools::from_env();
+    run(
+        Path::new(""),
+        out,
+        &[Stage::Join, Stage::Index],
+        params,
+        &tools,
+    )
 }
 
 /// Записать метаданные в `meta.json`.

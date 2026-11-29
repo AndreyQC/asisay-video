@@ -19,10 +19,14 @@ use super::AsrParams;
 /// Куски независимы, поэтому распознавание идёт параллельно по потокам:
 /// внутри ONNX Runtime потоки тоже используются, поэтому их число делится
 /// между кусками, чтобы не перегружать ядра.
+///
+/// `sink` — необязательный колбэк прогресса: по нему UI показывает, сколько
+/// кусков речи уже распознано (REQ-00002).
 pub fn recognize_all(
     chunks: &[SpeechChunk],
     params: &AsrParams,
     models: &AsrModels,
+    sink: Option<&crate::progress::ProgressSink>,
 ) -> Result<Vec<String>, PipelineError> {
     if chunks.is_empty() {
         return Ok(Vec::new());
@@ -35,6 +39,8 @@ pub fn recognize_all(
     let results: Mutex<Vec<Option<String>>> = Mutex::new((0..chunks.len()).map(|_| None).collect());
     let errors: Mutex<Vec<PipelineError>> = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
+    // Счётчик распознанных кусков — по нему UI показывает ход ASR.
+    let done = AtomicUsize::new(0);
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
@@ -51,6 +57,18 @@ pub fn recognize_all(
                     ) {
                         Ok(text) => {
                             results.lock().expect("счётчик результатов")[index] = Some(text);
+                            let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if let Some(sink) = sink {
+                                crate::progress::emit(
+                                    sink,
+                                    crate::progress::Progress::step(
+                                        crate::Stage::Asr,
+                                        finished,
+                                        chunks.len(),
+                                        "распознавание речи",
+                                    ),
+                                );
+                            }
                         }
                         Err(error) => {
                             errors.lock().expect("счётчик ошибок").push(error);
