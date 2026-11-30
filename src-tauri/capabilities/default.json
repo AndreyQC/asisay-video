@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Права приложения: системные диалоги выбора файла и папки.",
+  "windows": ["main"],
+  "permissions": ["core:default", "dialog:allow-open"]
+}

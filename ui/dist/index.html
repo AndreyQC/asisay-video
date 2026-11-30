@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>asisay-video — представление записи</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <div>
+          <h1>asisay-video</h1>
+          <p class="subtitle">Компактное, поисковое представление видеозаписи</p>
+        </div>
+      </div>
+      <div class="version" id="version">pipeline —</div>
+    </header>
+
+    <main class="layout">
+      <section class="panel run-panel">
+        <h2>Обработка записи</h2>
+
+        <div class="field">
+          <label for="video-path">Видеозапись</label>
+          <div class="row">
+            <input id="video-path" type="text" placeholder="путь к .mp4" spellcheck="false" />
+            <button id="pick-video" class="ghost" type="button">Обзор…</button>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="out-path">Каталог результата</label>
+          <div class="row">
+            <input id="out-path" type="text" placeholder="каталог для scenes.jsonl и index.db" spellcheck="false" />
+            <button id="pick-out" class="ghost" type="button">Обзор…</button>
+          </div>
+        </div>
+
+        <details class="advanced">
+          <summary>Дополнительно</summary>
+          <div class="field">
+            <label for="prompt">Термины домена (для распознавания)</label>
+            <input id="prompt" type="text" placeholder="XLSX|CSV|PicOS" spellcheck="false" />
+          </div>
+          <div class="row two">
+            <div class="field">
+              <label for="tokens">Бюджет представления, токенов</label>
+              <input id="tokens" type="number" value="30000" min="100" step="1000" />
+            </div>
+            <div class="field">
+              <label for="threads">Потоков распознавания</label>
+              <input id="threads" type="number" value="0" min="0" step="1" placeholder="по умолчанию" />
+            </div>
+          </div>
+        </details>
+
+        <div class="actions">
+          <button id="run" class="primary" type="button">Обработать</button>
+          <button id="reload" class="ghost" type="button">Загрузить представление</button>
+        </div>
+
+        <div class="progress" id="progress" hidden>
+          <div class="progress-bar" id="progress-bar"></div>
+        </div>
+        <div class="progress-meta" id="progress-meta"></div>
+
+        <div id="status" class="status" role="status" aria-live="polite"></div>
+
+        <ol id="stages" class="stages"></ol>
+      </section>
+
+      <section class="panel search-panel">
+        <h2>Поиск по представлению</h2>
+        <div class="row">
+          <input id="query" type="search" placeholder="например: XLSX" spellcheck="false" />
+          <select id="speaker" aria-label="Спикер">
+            <option value="">Все спикеры</option>
+          </select>
+          <button id="do-search" class="primary" type="button">Найти</button>
+        </div>
+        <div id="results" class="results"></div>
+      </section>
+
+      <section class="panel scenes-panel">
+        <h2>Сцены <span id="scene-count" class="count"></span></h2>
+        <div id="scene-list" class="scene-list"></div>
+      </section>
+
+      <section class="panel detail-panel">
+        <h2 id="detail-title">Сцена</h2>
+        <div id="detail" class="detail">
+          <p class="muted">Выбери сцену в списке.</p>
+        </div>
+      </section>
+    </main>
+
+    <script src="app.js"></script>
+  </body>
+</html>

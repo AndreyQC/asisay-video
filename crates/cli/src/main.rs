@@ -1,0 +1,478 @@
+//! CLI asisay-video: пайплайн компактного представления видеозаписи.
+//!
+//! Требования: REQ-00001 (headless-работа без интерактива, справка по
+//! команде, ненулевой код возврата при ошибке, результат в файлах),
+//! REQ-00002 (результат CLI и UI совпадает — CLI работает поверх того же
+//! ядра), REQ-00013 (прогресс и строка статуса, без всплывающих окон
+//! терминала).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use asisay_video_core::progress::{Progress, ProgressSink};
+use asisay_video_core::{Stage, PIPELINE_VERSION};
+
+mod progress;
+
+const USAGE: &str = "\
+asisay-video — компактное, поисковое представление видеозаписи
+
+ИСПОЛЬЗОВАНИЕ:
+    asisay-video <КОМАНДА> [АРГУМЕНТЫ]
+
+КОМАНДЫ:
+    run <VIDEO>            Обработать видеозапись: детект сцен, кадры + OCR,
+                           ASR + диаризация, join, индекс. Без интерактива.
+    search <QUERY>         Полнотекстовый поиск по готовому представлению
+                           (по OCR и транскрипту), фильтр по спикеру.
+                           Опции: --out <DIR>, --speaker <S1>.
+    edit <SCENE>          Править сцену: границы по времени и кадр.
+                           Опции: --out <DIR>, --start <ТАЙМКОД>,
+                           --end <ТАЙМКОД>, --frame <ПУТЬ>.
+    stages                 Список слоёв пайплайна и их требования.
+    version                Версия пайплайна.
+    help                   Эта справка.
+
+ОПЦИИ run:
+    --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
+    --stages <СПИСОК>     Слои пайплайна через запятую: scene, frame, asr,
+                           join, index (по умолчанию все).
+    --asr-prompt <ТЕРМИНЫ> Термины домена для распознавания: XLSX|CSV|PicOS.
+                           Нормализуют написание сокращений в тексте.
+    --asr-model <ИМЯ>      Модель распознавания (по умолчанию large-v3-turbo).
+    --asr-language <КОД>   Язык распознавания (по умолчанию ru; пусто — авто).
+    --asr-models <DIR>     Каталог моделей ASR (по умолчанию models/asr).
+    --asr-speaker-threshold <N>  Порог сходства голосов для диаризации,
+                           0..1 (по умолчанию 0.45).
+    --asr-speaker-window <С>  Окно эмбеддинга голоса, с (по умолчанию 2).
+    --asr-speaker-hop <С>   Шаг окна эмбеддинга, с (по умолчанию 1).
+    --join-target-tokens <N>  Бюджет представления, токенов (по умолчанию 30000).
+    --threads <N>          Потоков распознавания (по умолчанию — по ядрам).
+
+РЕЗУЛЬТАТ run:
+    <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
+    <DIR>/transcript.json  Реплики: время, спикер, текст.
+    <DIR>/frames/*.png     Кадры-скриншоты сцен.
+    <DIR>/index.db         Полнотекстовый индекс (SQLite FTS5).
+    <DIR>/representation.md Компактное представление записи (сцена → реплики).
+    <DIR>/meta.json        Версия пайплайна и параметры слоёв.
+
+ПРИМЕРЫ:
+    asisay-video run meeting.mp4 --out ./out
+    asisay-video run meeting.mp4 --out ./out --stages scene
+    asisay-video search \"XLSX\" --out ./out
+    asisay-video edit 12 --out ./out --start 00:12:00.000 --end 00:12:30.000
+";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match dispatch(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("asisay-video: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn dispatch(args: &[String]) -> Result<(), String> {
+    let Some(command) = args.first() else {
+        eprint!("{USAGE}");
+        return Err("не указана команда".to_string());
+    };
+
+    match command.as_str() {
+        "help" | "--help" | "-h" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        "version" | "--version" | "-V" => {
+            println!("asisay-video {PIPELINE_VERSION}");
+            Ok(())
+        }
+        "stages" => {
+            for (i, stage) in Stage::ALL.iter().enumerate() {
+                println!("{}. {}", i + 1, stage.title());
+            }
+            Ok(())
+        }
+        "run" => cmd_run(&args[1..]),
+        "search" => cmd_search(&args[1..]),
+        "edit" => cmd_edit(&args[1..]),
+        other => Err(format!("неизвестная команда: {other} (см. help)")),
+    }
+}
+
+/// `run <VIDEO> [--out DIR] [--stages LIST] [--asr-prompt TERMS] ...`
+fn cmd_run(args: &[String]) -> Result<(), String> {
+    let mut video: Option<PathBuf> = None;
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut stages: Option<Vec<Stage>> = None;
+    let mut params = asisay_video_core::pipeline::RunParams::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--stages" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--stages требует значения".to_string())?;
+                stages = Some(parse_stages(value)?);
+            }
+            "--asr-prompt" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-prompt требует значения".to_string())?;
+                params.asr.initial_prompt = value.clone();
+            }
+            "--asr-model" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-model требует значения".to_string())?;
+                params.asr.model = value.clone();
+            }
+            "--asr-language" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-language требует значения".to_string())?;
+                params.asr.language = value.clone();
+            }
+            "--asr-models" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-models требует значения".to_string())?;
+                params.asr.models_dir = PathBuf::from(value);
+            }
+            "--asr-speaker-threshold" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-threshold требует значения".to_string())?;
+                let threshold: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-threshold: не число: {value}"))?;
+                if !(0.0..=1.0).contains(&threshold) {
+                    return Err("--asr-speaker-threshold: должно быть от 0 до 1".to_string());
+                }
+                params.asr.speaker_threshold = threshold;
+            }
+            "--asr-speaker-window" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-window требует значения".to_string())?;
+                let window: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-window: не число: {value}"))?;
+                if window <= 0.0 {
+                    return Err("--asr-speaker-window: должно быть больше 0".to_string());
+                }
+                params.asr.speaker_window_s = window;
+            }
+            "--asr-speaker-hop" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--asr-speaker-hop требует значения".to_string())?;
+                let hop: f32 = value
+                    .parse()
+                    .map_err(|_| format!("--asr-speaker-hop: не число: {value}"))?;
+                if hop <= 0.0 {
+                    return Err("--asr-speaker-hop: должно быть больше 0".to_string());
+                }
+                params.asr.speaker_hop_s = hop;
+            }
+            "--join-target-tokens" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--join-target-tokens требует значения".to_string())?;
+                let tokens: usize = value
+                    .parse()
+                    .map_err(|_| format!("--join-target-tokens: не число: {value}"))?;
+                if tokens < 100 {
+                    return Err("--join-target-tokens: должно быть не меньше 100".to_string());
+                }
+                params.join.target_tokens = tokens;
+            }
+            "--threads" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--threads требует значения".to_string())?;
+                let count: i32 = value
+                    .parse()
+                    .map_err(|_| format!("--threads: не число: {value}"))?;
+                if count < 1 {
+                    return Err("--threads: должно быть не меньше 1".to_string());
+                }
+                params.asr.num_threads = count;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                if video.is_some() {
+                    return Err(format!("лишний аргумент: {other}"));
+                }
+                video = Some(PathBuf::from(other));
+            }
+        }
+        i += 1;
+    }
+
+    let video = video.ok_or_else(|| "run требует путь к видео".to_string())?;
+    if !video.exists() {
+        return Err(format!("файл не найден: {}", video.display()));
+    }
+
+    let stages = stages.unwrap_or_else(|| Stage::ALL.to_vec());
+
+    // Прогресс и статус — в stderr, обновляются на месте; итог — в stdout
+    // (REQ-00013). Ядро и CLI работают с одним трекером, поэтому числа
+    // совпадают с UI. Принтер под мьютексом: колбэк зовут рабочие потоки
+    // слоёв OCR и ASR.
+    let printer = std::sync::Arc::new(std::sync::Mutex::new(progress::ProgressPrinter::new(
+        &stages,
+    )));
+    let sink: ProgressSink = {
+        let printer = printer.clone();
+        asisay_video_core::progress::sink(move |event: Progress| {
+            if let Ok(mut printer) = printer.lock() {
+                printer.print(&event);
+            }
+        })
+    };
+
+    match asisay_video_core::pipeline::run_with_progress(
+        &video,
+        &out,
+        &stages,
+        &params,
+        &asisay_video_core::scene::FfmpegTools::from_env(),
+        Some(&sink),
+    ) {
+        Ok(summary) => {
+            if let Ok(printer) = printer.lock() {
+                printer.finish();
+            }
+            println!(
+                "готово: {} сцен, {} реплик (pipeline {})",
+                summary.scenes, summary.utterances, summary.pipeline_version
+            );
+            if summary.representation_tokens > 0 {
+                println!(
+                    "представление: ~{} токенов ({})",
+                    summary.representation_tokens,
+                    out.join("representation.md").display()
+                );
+            }
+            println!("результат: {}", out.display());
+            Ok(())
+        }
+        Err(err) => {
+            // Строку прогресса надо закрыть, иначе сообщение об ошибке
+            // приклеится к ней.
+            if let Ok(printer) = printer.lock() {
+                printer.finish();
+            }
+            Err(err.to_string())
+        }
+    }
+}
+
+/// Разобрать список слоёв: `scene,frame` → слои пайплайна.
+fn parse_stages(value: &str) -> Result<Vec<Stage>, String> {
+    let mut stages = Vec::new();
+    for name in value.split(',') {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let stage = match name {
+            "scene" => Stage::SceneDetect,
+            "frame" => Stage::FramesAndOcr,
+            "asr" => Stage::Asr,
+            "join" => Stage::Join,
+            "index" => Stage::Index,
+            other => return Err(format!("неизвестный слой: {other}")),
+        };
+        stages.push(stage);
+    }
+    if stages.is_empty() {
+        return Err("--stages: пустой список".to_string());
+    }
+    Ok(stages)
+}
+
+/// `edit <SCENE> [--out DIR] [--start TC] [--end TC] [--frame PATH]`
+///
+/// Правка сцены — тот же слой сцен, что и в UI (REQ-00012): границы по
+/// времени и кадр. После правки пересобираются индекс и представление —
+/// видео заново не декодируется.
+fn cmd_edit(args: &[String]) -> Result<(), String> {
+    let mut scene: Option<u32> = None;
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut t_start: Option<String> = None;
+    let mut t_end: Option<String> = None;
+    let mut frame: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--start" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--start требует значения".to_string())?;
+                t_start = Some(value.clone());
+            }
+            "--end" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--end требует значения".to_string())?;
+                t_end = Some(value.clone());
+            }
+            "--frame" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--frame требует значения".to_string())?;
+                frame = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                if scene.is_some() {
+                    return Err(format!("лишний аргумент: {other}"));
+                }
+                scene = Some(
+                    other
+                        .parse()
+                        .map_err(|_| format!("edit: номер сцены не число: {other}"))?,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let scene = scene.ok_or_else(|| "edit требует номер сцены".to_string())?;
+
+    // Границы и кадр берутся из текущего слоя сцен, если не заданы явно.
+    let scenes = asisay_video_core::pipeline::read_scenes(&out).map_err(|e| e.to_string())?;
+    let current = scenes
+        .iter()
+        .find(|item| item.scene_id == scene)
+        .ok_or_else(|| format!("сцена не найдена: {scene}"))?;
+    let t_start = t_start.unwrap_or_else(|| current.t_start.clone());
+    let t_end = t_end.unwrap_or_else(|| current.t_end.clone());
+    let frame = frame.or_else(|| Some(current.frame.clone()));
+
+    let edit = asisay_video_core::edit::SceneEdit {
+        scene_id: scene,
+        t_start,
+        t_end,
+        frame,
+    };
+    let outcome = asisay_video_core::edit::apply_edit(
+        &out,
+        &edit,
+        &asisay_video_core::pipeline::RunParams::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "сцена {}: {} — {}, кадр {}",
+        outcome.scene.scene_id,
+        outcome.scene.t_start,
+        outcome.scene.t_end,
+        outcome.scene.frame
+    );
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        outcome.scenes, outcome.utterances, outcome.representation_tokens
+    );
+    Ok(())
+}
+
+/// `search <QUERY> [--out DIR] [--speaker S]`
+fn cmd_search(args: &[String]) -> Result<(), String> {
+    let mut query: Option<String> = None;
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut speaker: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--speaker" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--speaker требует значения".to_string())?;
+                speaker = Some(value.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                if query.is_some() {
+                    return Err(format!("лишний аргумент: {other}"));
+                }
+                query = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let query = query.ok_or_else(|| "search требует запрос".to_string())?;
+    let index = out.join("index.db");
+    if !index.exists() {
+        return Err(format!("индекс не найден: {}", index.display()));
+    }
+
+    match asisay_video_core::index::search_with_speaker(&query, speaker.as_deref(), &index) {
+        Ok(hits) => {
+            for hit in hits {
+                let who = if hit.speaker.is_empty() {
+                    "экран".to_string()
+                } else {
+                    hit.speaker.clone()
+                };
+                println!(
+                    "{} {} {} [{}] — {}",
+                    hit.scene_id, hit.t_start, hit.frame, who, hit.snippet
+                );
+            }
+            Ok(())
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}

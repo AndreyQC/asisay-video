@@ -1,0 +1,25 @@
+[package]
+name = "asisay-video-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Tauri-приложение asisay-video: прогресс, список сцен, поиск, правка сцен"
+
+[lib]
+name = "asisay_video_ui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "asisay-video-ui"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+asisay-video-core = { workspace = true }
+asisay-video-format = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"

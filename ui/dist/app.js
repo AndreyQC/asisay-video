@@ -1,0 +1,429 @@
+// asisay-video UI — оболочка над ядром пайплайна.
+//
+// UI не содержит логики обработки видео: все операции выполняет ядро
+// (asisay-video-core), сюда приходят только данные и команды (REQ-00002,
+// REQ-00003).
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const el = (id) => document.getElementById(id);
+
+const state = {
+  out: "",
+  scenes: [],
+  activeScene: null,
+  running: false,
+};
+
+// --- Хелперы ---------------------------------------------------------------
+
+function setStatus(text, kind) {
+  const status = el("status");
+  status.textContent = text;
+  status.className = "status" + (kind ? " " + kind : "");
+}
+
+function formatTime(seconds) {
+  const value = Math.max(0, Math.floor(seconds || 0));
+  const m = String(Math.floor(value / 60)).padStart(2, "0");
+  const s = String(value % 60).padStart(2, "0");
+  return `${m}:${s}`;
+}
+
+function snippet(text, limit) {
+  const clean = (text || "").replace(/\s+/g, " ").trim();
+  return clean.length > limit ? clean.slice(0, limit) + "…" : clean;
+}
+
+// --- Этапы пайплайна -------------------------------------------------------
+
+async function initStages() {
+  const stages = await invoke("stages");
+  el("stages").innerHTML = stages
+    .map(
+      (stage) =>
+        `<li data-slug="${stage.slug}"><span class="stage-name">${stage.title}</span>` +
+        `<span class="stage-detail">ожидание</span></li>`
+    )
+    .join("");
+}
+
+function markStage(slug, detail, kind) {
+  const item = el("stages").querySelector(`li[data-slug="${slug}"]`);
+  if (!item) return;
+  item.classList.remove("active", "done");
+  if (kind) item.classList.add(kind);
+  if (detail) item.querySelector(".stage-detail").textContent = detail;
+}
+
+function resetStages() {
+  el("stages")
+    .querySelectorAll("li")
+    .forEach((item) => {
+      item.classList.remove("active", "done");
+      item.querySelector(".stage-detail").textContent = "ожидание";
+    });
+}
+
+// --- Запуск обработки ------------------------------------------------------
+
+async function startRun() {
+  if (state.running) return;
+  const video = el("video-path").value.trim();
+  const out = el("out-path").value.trim();
+  if (!video) {
+    setStatus("укажи путь к видеозаписи", "error");
+    return;
+  }
+  if (!out) {
+    setStatus("укажи каталог результата", "error");
+    return;
+  }
+
+  const tokens = parseInt(el("tokens").value, 10);
+  const threads = parseInt(el("threads").value, 10);
+
+  state.running = true;
+  state.out = out;
+  el("run").disabled = true;
+  resetStages();
+  resetProgress();
+  setStatus("обработка запущена…");
+
+  try {
+    await invoke("start_run", {
+      request: {
+        video,
+        out,
+        stages: [],
+        asrPrompt: el("prompt").value.trim() || null,
+        joinTargetTokens: Number.isFinite(tokens) ? tokens : null,
+        threads: Number.isFinite(threads) && threads > 0 ? threads : null,
+      },
+    });
+  } catch (error) {
+    state.running = false;
+    el("run").disabled = false;
+    setStatus(String(error), "error");
+  }
+}
+
+async function onProgress(event) {
+  const payload = event.payload;
+  // Событие несёт готовое состояние от трекера ядра: slug этапа, процент и
+  // счётчик. Этап ищется по slug — по имени варианта он не находится.
+  const counter = payload.total > 0 ? `: ${payload.done} из ${payload.total}` : "";
+  markStage(
+    payload.slug,
+    `${payload.detail}${counter}`,
+    payload.kind === "Finished" ? "done" : "active"
+  );
+  setProgress(payload);
+  setStatus(`${payload.title} — ${payload.detail}`);
+}
+
+function setProgress(payload) {
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  const meta = el("progress-meta");
+  if (!bar || !fill) return;
+
+  bar.hidden = false;
+  fill.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
+
+  const counter = payload.total > 0 ? ` ${payload.done}/${payload.total}` : "";
+  meta.textContent = `${Math.round(payload.percent)}% · этап ${payload.stageIndex + 1} из ${payload.stageCount}${counter}`;
+}
+
+function resetProgress() {
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  const meta = el("progress-meta");
+  if (!bar || !fill) return;
+  bar.hidden = true;
+  fill.style.width = "0%";
+  if (meta) meta.textContent = "";
+}
+
+async function onFinished(event) {
+  const summary = event.payload;
+  state.running = false;
+  el("run").disabled = false;
+  el("stages")
+    .querySelectorAll("li")
+    .forEach((item) => {
+      item.classList.remove("active");
+      item.classList.add("done");
+    });
+  // Пайплайн дошёл до конца — полоса полная.
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  if (bar && fill) {
+    bar.hidden = false;
+    fill.style.width = "100%";
+  }
+  const meta = el("progress-meta");
+  if (meta) meta.textContent = "100% · готово";
+  setStatus(
+    `готово: ${summary.scenes} сцен, ${summary.utterances} реплик, ` +
+      `представление ~${summary.representationTokens} токенов`,
+    "ok"
+  );
+  await loadScenes();
+  await loadSpeakers();
+}
+
+function onFailed(event) {
+  state.running = false;
+  el("run").disabled = false;
+  setStatus(String(event.payload), "error");
+}
+
+// --- Сцены -----------------------------------------------------------------
+
+async function loadScenes() {
+  const out = el("out-path").value.trim();
+  if (!out) {
+    setStatus("укажи каталог результата", "error");
+    return;
+  }
+  state.out = out;
+  try {
+    const scenes = await invoke("load_scenes", { out });
+    state.scenes = scenes;
+    el("scene-count").textContent = scenes.length ? String(scenes.length) : "";
+    renderScenes();
+  } catch (error) {
+    setStatus(String(error), "error");
+  }
+}
+
+function renderScenes() {
+  const list = el("scene-list");
+  if (!state.scenes.length) {
+    list.innerHTML = '<p class="empty">Представление не загружено.</p>';
+    return;
+  }
+  list.innerHTML = state.scenes
+    .map(
+      (scene) =>
+        `<div class="scene" data-scene="${scene.sceneId}">` +
+        `<div class="scene-head"><span>Сцена ${scene.sceneId}</span>` +
+        `<span class="time">${scene.tStart.slice(0, 8)} — ${scene.tEnd.slice(0, 8)}</span></div>` +
+        `<div class="ocr">${escapeHtml(snippet(scene.ocrText, 90) || "без текста")}</div>` +
+        `<div class="utterance-count">${scene.utterances.length} реплик</div>` +
+        `</div>`
+    )
+    .join("");
+
+  list.querySelectorAll(".scene").forEach((item) => {
+    item.addEventListener("click", () => {
+      const id = parseInt(item.dataset.scene, 10);
+      selectScene(id);
+    });
+  });
+}
+
+async function selectScene(id) {
+  const scene = state.scenes.find((item) => item.sceneId === id);
+  if (!scene) return;
+  state.activeScene = scene;
+
+  el("scene-list")
+    .querySelectorAll(".scene")
+    .forEach((item) => {
+      item.classList.toggle("active", parseInt(item.dataset.scene, 10) === id);
+    });
+
+  el("detail-title").textContent = `Сцена ${scene.sceneId}`;
+  const frame = await invoke("read_frame", { out: state.out, frame: scene.frame });
+  const frames = await invoke("list_frames", { out: state.out });
+
+  el("detail").innerHTML = `
+    <img class="frame" src="${frame}" alt="Кадр сцены ${scene.sceneId}" />
+    <div class="block">
+      <h3>Текст кадра</h3>
+      <div class="ocr-text">${escapeHtml(scene.ocrText || "—")}</div>
+    </div>
+    <div class="block">
+      <h3>Реплики</h3>
+      <div class="utterances">${
+        scene.utterances.length
+          ? scene.utterances
+              .map(
+                (utterance) =>
+                  `<div class="utterance"><span class="who">${escapeHtml(
+                    utterance.speaker
+                  )}</span>${escapeHtml(utterance.text)}</div>`
+              )
+              .join("")
+          : '<p class="empty">В этой сцене никто не говорил.</p>'
+      }</div>
+    </div>
+    <div class="block">
+      <h3>Правка сцены</h3>
+      <form class="edit-form" id="edit-form">
+        <div class="row two">
+          <div class="field">
+            <label for="edit-start">Начало</label>
+            <input id="edit-start" type="text" value="${scene.tStart}" />
+          </div>
+          <div class="field">
+            <label for="edit-end">Конец</label>
+            <input id="edit-end" type="text" value="${scene.tEnd}" />
+          </div>
+        </div>
+        <div class="field">
+          <label for="edit-frame">Кадр</label>
+          <select id="edit-frame">${frames
+            .map(
+              (item) =>
+                `<option value="${item}" ${
+                  item === scene.frame ? "selected" : ""
+                }>${item}</option>`
+            )
+            .join("")}</select>
+        </div>
+        <p class="hint">
+          После сохранения пересобираются индекс и представление — видео заново
+          не декодируется.
+        </p>
+        <div id="edit-error" class="edit-error"></div>
+        <div class="row">
+          <button class="primary" type="submit">Сохранить правку</button>
+        </div>
+      </form>
+    </div>`;
+
+  el("edit-form").addEventListener("submit", saveEdit);
+}
+
+async function saveEdit(event) {
+  event.preventDefault();
+  const scene = state.activeScene;
+  if (!scene) return;
+  const error = el("edit-error");
+  error.textContent = "";
+  try {
+    const result = await invoke("update_scene", {
+      out: state.out,
+      sceneId: scene.sceneId,
+      tStart: el("edit-start").value.trim(),
+      tEnd: el("edit-end").value.trim(),
+      frame: el("edit-frame").value,
+    });
+    setStatus(
+      `сцена ${result.scene.sceneId} сохранена; пересобрано ${result.scenes} сцен, ` +
+        `${result.utterances} реплик`,
+      "ok"
+    );
+    await loadScenes();
+    await selectScene(result.scene.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
+}
+
+// --- Поиск -----------------------------------------------------------------
+
+async function loadSpeakers() {
+  try {
+    const speakers = await invoke("speakers", { out: state.out });
+    const select = el("speaker");
+    const current = select.value;
+    select.innerHTML =
+      '<option value="">Все спикеры</option>' +
+      speakers.map((item) => `<option value="${item}">${item}</option>`).join("");
+    select.value = current;
+  } catch (error) {
+    /* фильтр не критичен */
+  }
+}
+
+async function runSearch() {
+  const query = el("query").value.trim();
+  if (!query) {
+    el("results").innerHTML = "";
+    return;
+  }
+  try {
+    const hits = await invoke("search", {
+      out: state.out,
+      query,
+      speaker: el("speaker").value || null,
+    });
+    if (!hits.length) {
+      el("results").innerHTML = '<p class="empty">Ничего не найдено.</p>';
+      return;
+    }
+    el("results").innerHTML = hits
+      .map(
+        (hit) =>
+          `<div class="result" data-scene="${hit.sceneId}">` +
+          `<div class="meta"><span>Сцена ${hit.sceneId}</span>` +
+          `<span>${hit.tStart.slice(0, 8)}</span>` +
+          `<span>${hit.kind === "speech" ? hit.speaker : "экран"}</span></div>` +
+          `<div>${escapeHtml(snippet(hit.snippet, 160))}</div>` +
+          `</div>`
+      )
+      .join("");
+    el("results")
+      .querySelectorAll(".result")
+      .forEach((item) => {
+        item.addEventListener("click", () => {
+          const id = parseInt(item.dataset.scene, 10);
+          selectScene(id);
+          const scene = el("scene-list").querySelector(`.scene[data-scene="${id}"]`);
+          if (scene) scene.scrollIntoView({ block: "nearest" });
+        });
+      });
+  } catch (error) {
+    el("results").innerHTML = `<p class="empty">${escapeHtml(String(error))}</p>`;
+  }
+}
+
+// --- Обзор файлов ----------------------------------------------------------
+//
+// Диалоги открываются ядром приложения (Rust-команды): JS-обвязки плагина
+// в проекте нет, фронтенд статический — Node в рантайме не нужен
+// (REQ-00003).
+
+async function pickVideo() {
+  const selected = await invoke("pick_video");
+  if (selected) el("video-path").value = selected;
+}
+
+async function pickOut() {
+  const selected = await invoke("pick_out_dir");
+  if (selected) el("out-path").value = selected;
+}
+
+// --- Служебное -------------------------------------------------------------
+
+function escapeHtml(text) {
+  return String(text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function init() {
+  await initStages();
+  el("version").textContent = "pipeline " + (await invoke("pipeline_version"));
+  listen("pipeline://progress", onProgress);
+  listen("pipeline://finished", onFinished);
+  listen("pipeline://failed", onFailed);
+
+  el("run").addEventListener("click", startRun);
+  el("reload").addEventListener("click", loadScenes);
+  el("do-search").addEventListener("click", runSearch);
+  el("query").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") runSearch();
+  });
+  el("pick-video").addEventListener("click", pickVideo);
+  el("pick-out").addEventListener("click", pickOut);
+}
+
+init();

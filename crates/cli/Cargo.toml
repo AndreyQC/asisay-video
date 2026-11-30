@@ -1,0 +1,14 @@
+[package]
+name = "asisay-video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI: пайплайн компактного представления видеозаписи (asisay-video)"
+
+[[bin]]
+name = "asisay-video"
+path = "src/main.rs"
+
+[dependencies]
+asisay-video-core = { path = "../core" }
+asisay-video-format = { workspace = true }
