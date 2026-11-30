@@ -9,8 +9,9 @@
 
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Stdio};
 
+use crate::spawn;
 use crate::PipelineError;
 
 /// Пути к бинарям FFmpeg.
@@ -48,7 +49,7 @@ impl FfmpegTools {
 
     /// Метаданные видеопотока: частота кадров, длительность, размеры.
     pub fn probe(&self, video: &Path) -> Result<VideoMeta, PipelineError> {
-        let output = Command::new(&self.ffprobe)
+        let output = spawn::command(&self.ffprobe)
             .args([
                 "-v",
                 "error",
@@ -145,7 +146,7 @@ impl FfmpegTools {
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, PipelineError> {
-        let output = Command::new(&self.ffmpeg)
+        let output = spawn::command(&self.ffmpeg)
             .args(["-v", "error", "-nostdin", "-ss"])
             .arg(format!("{time:.6}"))
             .arg("-i")
@@ -198,7 +199,7 @@ impl FfmpegTools {
         height: u32,
     ) -> Result<GrayFrameReader, PipelineError> {
         let filter = format!("scale={width}:{height}:flags=bilinear");
-        let mut child = Command::new(&self.ffmpeg)
+        let mut child = spawn::command(&self.ffmpeg)
             .args(["-v", "error", "-nostdin", "-i"])
             .arg(video)
             .args([

@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use asisay_video_core::edit::{self, SceneEdit};
 use asisay_video_core::index;
 use asisay_video_core::pipeline::{self, RunParams};
-use asisay_video_core::progress::{self, Progress, ProgressSink};
+use asisay_video_core::progress::{self, Progress, ProgressSink, ProgressTracker};
 use asisay_video_core::{Stage, PIPELINE_VERSION};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -26,7 +26,6 @@ pub const EVENT_PROGRESS: &str = "pipeline://progress";
 pub const EVENT_FINISHED: &str = "pipeline://finished";
 /// Событие ошибки прогона: payload — строка с текстом ошибки.
 pub const EVENT_FAILED: &str = "pipeline://failed";
-
 /// Запрос на запуск пайплайна.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,9 +190,21 @@ fn run_with_events(
     params: &RunParams,
 ) -> Result<RunSummary, asisay_video_core::PipelineError> {
     let emitter = app.clone();
-    let sink: ProgressSink = progress::sink(move |event: Progress| {
-        let _ = emitter.emit(EVENT_PROGRESS, event);
-    });
+    // Трекер ядра считает проценты: UI получает то же состояние, что и CLI
+    // (REQ-00013). Он живёт в замыкании колбэка — колбэк вызывается из
+    // рабочих потоков слоёв OCR и ASR.
+    let tracker = std::sync::Arc::new(std::sync::Mutex::new(ProgressTracker::new(stages)));
+    let sink: ProgressSink = {
+        let tracker = tracker.clone();
+        progress::sink(move |event: Progress| {
+            let view = match tracker.lock() {
+                Ok(mut tracker) => tracker.update(&event),
+                // Трекер занят — событие пропускаем, обработка не ломается.
+                Err(_) => return,
+            };
+            let _ = emitter.emit(EVENT_PROGRESS, view);
+        })
+    };
     run_pipeline(video, out, stages, params, Some(&sink))
 }
 

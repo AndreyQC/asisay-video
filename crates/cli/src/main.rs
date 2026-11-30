@@ -3,12 +3,16 @@
 //! Требования: REQ-00001 (headless-работа без интерактива, справка по
 //! команде, ненулевой код возврата при ошибке, результат в файлах),
 //! REQ-00002 (результат CLI и UI совпадает — CLI работает поверх того же
-//! ядра).
+//! ядра), REQ-00013 (прогресс и строка статуса, без всплывающих окон
+//! терминала).
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use asisay_video_core::progress::{Progress, ProgressSink};
 use asisay_video_core::{Stage, PIPELINE_VERSION};
+
+mod progress;
 
 const USAGE: &str = "\
 asisay-video — компактное, поисковое представление видеозаписи
@@ -236,14 +240,34 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
 
     let stages = stages.unwrap_or_else(|| Stage::ALL.to_vec());
 
-    match asisay_video_core::run_with_params(
+    // Прогресс и статус — в stderr, обновляются на месте; итог — в stdout
+    // (REQ-00013). Ядро и CLI работают с одним трекером, поэтому числа
+    // совпадают с UI. Принтер под мьютексом: колбэк зовут рабочие потоки
+    // слоёв OCR и ASR.
+    let printer = std::sync::Arc::new(std::sync::Mutex::new(progress::ProgressPrinter::new(
+        &stages,
+    )));
+    let sink: ProgressSink = {
+        let printer = printer.clone();
+        asisay_video_core::progress::sink(move |event: Progress| {
+            if let Ok(mut printer) = printer.lock() {
+                printer.print(&event);
+            }
+        })
+    };
+
+    match asisay_video_core::pipeline::run_with_progress(
         &video,
         &out,
         &stages,
         &params,
         &asisay_video_core::scene::FfmpegTools::from_env(),
+        Some(&sink),
     ) {
         Ok(summary) => {
+            if let Ok(printer) = printer.lock() {
+                printer.finish();
+            }
             println!(
                 "готово: {} сцен, {} реплик (pipeline {})",
                 summary.scenes, summary.utterances, summary.pipeline_version
@@ -258,7 +282,14 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             println!("результат: {}", out.display());
             Ok(())
         }
-        Err(err) => Err(err.to_string()),
+        Err(err) => {
+            // Строку прогресса надо закрыть, иначе сообщение об ошибке
+            // приклеится к ней.
+            if let Ok(printer) = printer.lock() {
+                printer.finish();
+            }
+            Err(err.to_string())
+        }
     }
 }
 
