@@ -15,6 +15,7 @@ pub mod join;
 pub mod pipeline;
 pub mod progress;
 pub mod scene;
+pub mod spawn;
 
 pub use asisay_video_format as format;
 

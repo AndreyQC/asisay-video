@@ -4,9 +4,10 @@
 //! рантайме нет (REQ-00003).
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::scene::FfmpegTools;
+use crate::spawn;
 use crate::PipelineError;
 
 use super::SAMPLE_RATE;
@@ -16,7 +17,7 @@ use super::SAMPLE_RATE;
 /// FFmpeg отдаёт сырые семплы на stdout: `-ac 1` — моно, `-ar 16000` — частота
 /// дискретизации, `-f f32le` — формат без заголовка.
 pub fn decode(video: &Path, tools: &FfmpegTools) -> Result<Vec<f32>, PipelineError> {
-    let output = Command::new(&tools.ffmpeg)
+    let output = spawn::command(&tools.ffmpeg)
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(video)
         .args([
