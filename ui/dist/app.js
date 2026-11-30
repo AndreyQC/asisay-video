@@ -88,6 +88,7 @@ async function startRun() {
   state.out = out;
   el("run").disabled = true;
   resetStages();
+  resetProgress();
   setStatus("обработка запущена…");
 
   try {
@@ -110,20 +111,39 @@ async function startRun() {
 
 async function onProgress(event) {
   const payload = event.payload;
-  const stages = await invoke("stages");
-  const stage = stages.find((item) => item.slug === payload.stage);
-  const title = stage ? stage.title : payload.stage;
+  // Событие несёт готовое состояние от трекера ядра: slug этапа, процент и
+  // счётчик. Этап ищется по slug — по имени варианта он не находится.
+  const counter = payload.total > 0 ? `: ${payload.done} из ${payload.total}` : "";
+  markStage(
+    payload.slug,
+    `${payload.detail}${counter}`,
+    payload.kind === "Finished" ? "done" : "active"
+  );
+  setProgress(payload);
+  setStatus(`${payload.title} — ${payload.detail}`);
+}
 
-  if (payload.total > 0) {
-    markStage(
-      payload.stage,
-      `${payload.detail}: ${payload.done} из ${payload.total}`,
-      "active"
-    );
-  } else {
-    markStage(payload.stage, payload.detail, "active");
-  }
-  setStatus(`${title} — ${payload.detail}`);
+function setProgress(payload) {
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  const meta = el("progress-meta");
+  if (!bar || !fill) return;
+
+  bar.hidden = false;
+  fill.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
+
+  const counter = payload.total > 0 ? ` ${payload.done}/${payload.total}` : "";
+  meta.textContent = `${Math.round(payload.percent)}% · этап ${payload.stageIndex + 1} из ${payload.stageCount}${counter}`;
+}
+
+function resetProgress() {
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  const meta = el("progress-meta");
+  if (!bar || !fill) return;
+  bar.hidden = true;
+  fill.style.width = "0%";
+  if (meta) meta.textContent = "";
 }
 
 async function onFinished(event) {
@@ -136,6 +156,15 @@ async function onFinished(event) {
       item.classList.remove("active");
       item.classList.add("done");
     });
+  // Пайплайн дошёл до конца — полоса полная.
+  const bar = el("progress");
+  const fill = el("progress-bar");
+  if (bar && fill) {
+    bar.hidden = false;
+    fill.style.width = "100%";
+  }
+  const meta = el("progress-meta");
+  if (meta) meta.textContent = "100% · готово";
   setStatus(
     `готово: ${summary.scenes} сцен, ${summary.utterances} реплик, ` +
       `представление ~${summary.representationTokens} токенов`,
