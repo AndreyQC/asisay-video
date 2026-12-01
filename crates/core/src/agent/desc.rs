@@ -97,6 +97,7 @@ struct Prepared {
     max_width: u32,
     quality: u8,
     window_s: u32,
+    only_missing: bool,
 }
 
 /// Собрать всё нужное для запросов; ошибка — с понятной причиной.
@@ -160,6 +161,7 @@ fn prepare(out: &Path, agent: &AgentParams) -> Result<Prepared, String> {
         max_width: config.agent.desc.frame_max_width,
         quality: config.agent.desc.frame_jpeg_quality,
         window_s: config.agent.context.utterance_window_s,
+        only_missing: agent.only_missing,
     })
 }
 
@@ -188,6 +190,10 @@ fn describe_all(
     };
 
     for (index, scene) in scenes.iter_mut().enumerate() {
+        // Продолжение после сбоя: уже описанные сцены не трогаются.
+        if prepared.only_missing && !scene.visual_desc.trim().is_empty() {
+            continue;
+        }
         let frame_path = out.join(&scene.frame);
         let scene_prompt = ScenePrompt {
             scene_id: scene.scene_id,
@@ -220,6 +226,12 @@ fn describe_all(
         }
     }
 
+    // Описано считаются все сцены с непустым описанием — в том числе
+    // оставленные с прошлого прогона (`--only-missing`).
+    stats.described = scenes
+        .iter()
+        .filter(|scene| !scene.visual_desc.trim().is_empty())
+        .count();
     if stats.failed > 0 {
         stats.reason = format!(
             "{} из {} сцен не описаны: причины в отчёте слоя",
@@ -303,11 +315,22 @@ fn write_and_rebuild(
         meta.params
             .insert("desc.described".into(), stats.described.to_string());
         meta.params.insert("desc.failed".into(), stats.failed.to_string());
-        if let Some(reason) = stats.failures.first() {
-            meta.params
-                .insert("desc.last_failure".into(), format!("{}: {}", reason.scene_id, reason.reason));
+        if let Some(model) = &stats.model {
+            // Идентификатор модели описаний — в метаданные (REQ-00009).
+            meta.models.insert("desc".into(), model.clone());
+        }
+        if let Some(failure) = stats.failures.first() {
+            meta.params.insert(
+                "desc.last_failure".into(),
+                format!("{}: {}", failure.scene_id, failure.reason),
+            );
         }
     }
+    // Объём представления — после сборки: по нему видно, что урезалось.
+    meta.params.insert(
+        "join.representation_tokens".into(),
+        representation.tokens.to_string(),
+    );
     crate::pipeline::write_meta(out, &meta)?;
 
     let index_path = out.join("index.db");
@@ -373,6 +396,7 @@ mod tests {
         let agent = AgentParams {
             config_path: Some(dir.join("нет-такого.yaml")),
             context_path: None,
+            only_missing: false,
         };
         let stats = run_desc(&dir, &agent, &JoinParams::default(), None).expect("слой отработал");
         assert!(stats.skipped, "слой пропущен: {stats:?}");

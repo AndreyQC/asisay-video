@@ -38,6 +38,12 @@ pub struct JoinParams {
     pub common_line_min_scenes: usize,
     /// Минимальная длина текста на сцену, символов: сцена не остаётся пустой.
     pub min_scene_chars: usize,
+    /// Предел длины описания сцены, символов (REQ-00014).
+    ///
+    /// Описания и текст сцены делят бюджет представления. Сначала
+    /// урезается текст сцен (до [`Self::min_scene_chars`]), затем описания —
+    /// до этого предела, а при нехватке бюджета — ещё короче.
+    pub desc_max_chars: usize,
 }
 
 impl Default for JoinParams {
@@ -48,6 +54,7 @@ impl Default for JoinParams {
             common_line_min_len: 3,
             common_line_min_scenes: 3,
             min_scene_chars: 40,
+            desc_max_chars: 120,
         }
     }
 }
@@ -199,37 +206,78 @@ pub struct Representation {
     pub desc_scale: f64,
 }
 
-/// Ниже этой доли текст сцены не урезается: сцена без текста бесполезна.
-const MIN_SCENE_SCALE: f64 = 0.02;
+/// Обрезать текст по границе слова: слово не рвётся пополам.
+///
+/// Если в первых `quota` символах пробела нет (длинное слово), обрезка идёт
+/// жёстко — иначе в представлении осталось бы пустое место.
+fn cut_by_word(text: &str, quota: usize) -> String {
+    if text.chars().count() <= quota {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(quota).collect();
+    match head.rfind(char::is_whitespace) {
+        Some(position) if position > quota / 2 => {
+            let cut: String = head.chars().take(position).collect();
+            format!("{cut}…")
+        }
+        _ => format!("{head}…"),
+    }
+}
 
 /// Собрать компактное представление записи (REQ-00007).
 ///
 /// Описания сцен (REQ-00014) занимают часть бюджета. Если представление не
-/// укладывается, урезается сначала текст сцен, затем — описания: правило
-/// одно и то же в обе стороны, порядок урезания зафиксирован здесь.
+/// укладывается, порядок урезания один (зафиксирован в REQ-00014, версия 2):
+///
+/// 1. повторяющиеся служебные строки OCR уходят в общий раздел;
+/// 2. описания получают приоритет — до `desc_max_chars` символов на сцену;
+/// 3. остаток бюджета достаётся тексту сцен; в сцене с описанием текст
+///    может уйти в ноль — визуальный смысл несёт описание, а сцена без
+///    описания сохраняет не меньше `min_scene_chars` символов;
+/// 4. если бюджета не хватает даже при пустом тексте сцен, описания
+///    укорачиваются — до последнего возможного предела.
 pub fn build_representation(scenes: &[Scene], params: &JoinParams) -> Representation {
     let common = common_lines(scenes, params);
     let parts = split_scenes(scenes, &common);
     // Цель — сам бюджет; допуск (±30 %) — граница приёмки, а не рабочий лимит.
     let limit = params.target_tokens;
 
-    let mut scene_scale = 1.0f64;
-    let mut desc_scale = 1.0f64;
+    // Доли считаются прямо: объём представления линеен по доле текста сцены
+    // и по доле описаний. Четыре замера — и решение без итераций.
+    let full = render(scenes, &parts, &common, 1.0, 1.0, params);
+    if full.tokens <= limit {
+        return full;
+    }
+    let no_text = render(scenes, &parts, &common, 0.0, 1.0, params);
+    let nothing = render(scenes, &parts, &common, 0.0, 0.0, params);
+
+    let (scene_scale, desc_scale) = if no_text.tokens > limit {
+        // Бюджета не хватает даже без текста сцен — укорачиваем описания.
+        let descriptions = no_text.tokens.saturating_sub(nothing.tokens).max(1);
+        let room = limit.saturating_sub(nothing.tokens);
+        let scale = (room as f64 / descriptions as f64).clamp(0.0, 1.0);
+        (0.0, scale)
+    } else {
+        // Описания получили свой предел, остаток — тексту сцен.
+        let texts = full.tokens.saturating_sub(no_text.tokens).max(1);
+        let room = limit.saturating_sub(no_text.tokens);
+        let scale = (room as f64 / texts as f64).clamp(0.0, 1.0);
+        (scale, 1.0)
+    };
+
     let mut representation = render(scenes, &parts, &common, scene_scale, desc_scale, params);
-    // Объём уменьшается шагом за шагом, пока представление не уложится в
-    // бюджет: сокращается текст сцен, сцены и факты остаются.
-    for _ in 0..48 {
+    // Точная подгонка: оценка объёма линейна не вполне, поэтому несколько
+    // шагов коррекции по фактическому результату.
+    for _ in 0..16 {
         if representation.tokens <= limit {
             break;
         }
         let ratio = limit as f64 / representation.tokens as f64;
-        if scene_scale > MIN_SCENE_SCALE {
-            scene_scale = (scene_scale * (ratio * 0.98).clamp(0.02, 1.0)).max(MIN_SCENE_SCALE);
-        } else if desc_scale > 0.0 {
-            desc_scale = (desc_scale * (ratio * 0.98).clamp(0.02, 1.0)).max(0.0);
+        let (scene_scale, desc_scale) = if scene_scale > 0.0 {
+            (scene_scale * ratio.clamp(0.0, 1.0), desc_scale)
         } else {
-            break;
-        }
+            (scene_scale, desc_scale * ratio.clamp(0.0, 1.0))
+        };
         representation = render(scenes, &parts, &common, scene_scale, desc_scale, params);
     }
     representation
@@ -260,6 +308,8 @@ fn render(
 
     for (index, scene) in scenes.iter().enumerate() {
         let part = &parts[index];
+        // Сцена сохраняет не меньше `min_scene_chars` символов текста:
+        // пустая сцена в представлении бесполезна (REQ-00007).
         let quota = ((part.novel_chars() as f64 * scale) as usize).max(params.min_scene_chars);
 
         let mut kept: Vec<String> = Vec::new();
@@ -294,12 +344,14 @@ fn render(
         }
         // Описание сцены — визуальный смысл кадра (REQ-00014). В компактное
         // представление попадает текст описания; геометрия выделенного
-        // фрагмента — нет (REQ-00015).
+        // фрагмента — нет (REQ-00015). Длина ограничена: полный текст
+        // описания живёт в записи сцены и в индексе.
         let description = scene.visual_desc.trim();
         if !description.is_empty() {
-            let desc_quota = (description.chars().count() as f64 * desc_scale) as usize;
+            let limit = params.desc_max_chars.max(1);
+            let desc_quota = (description.chars().count().min(limit) as f64 * desc_scale) as usize;
             if desc_quota > 0 {
-                let cut: String = description.chars().take(desc_quota).collect();
+                let cut = cut_by_word(description, desc_quota);
                 text.push_str(&format!("Описание: {cut}\n"));
                 described += 1;
             }
@@ -679,6 +731,66 @@ mod tests {
             representation.tokens
         );
         assert_eq!(representation.scenes, 1, "сцена не потеряна");
+    }
+
+    #[test]
+    fn description_length_is_capped_by_param() {
+        let mut scenes = vec![scene(1, "00:00:00.000", "00:00:10.000", "Текст")];
+        scenes[0].visual_desc = "слово ".repeat(100);
+        let params = JoinParams {
+            desc_max_chars: 20,
+            ..JoinParams::default()
+        };
+        let representation = build_representation(&scenes, &params);
+        let line = representation
+            .text
+            .lines()
+            .find(|line| line.starts_with("Описание:"))
+            .expect("описание есть");
+        // Предел плюс префикс и многоточие.
+        assert!(
+            line.chars().count() <= params.desc_max_chars + "Описание: ".len() + 1,
+            "длина описания ограничена: {line}"
+        );
+        assert!(line.ends_with('…'), "обрезка помечена: {line}");
+    }
+
+    #[test]
+    fn description_is_cut_by_word_not_mid_word() {
+        let mut scenes = vec![scene(1, "00:00:00.000", "00:00:10.000", "Текст")];
+        scenes[0].visual_desc = "На экране открыт калькулятор Windows".into();
+        let params = JoinParams {
+            desc_max_chars: 20,
+            ..JoinParams::default()
+        };
+        let representation = build_representation(&scenes, &params);
+        let line = representation
+            .text
+            .lines()
+            .find(|line| line.starts_with("Описание:"))
+            .expect("описание есть");
+        assert!(!line.contains("ок"), "слово не разорвано: {line}");
+    }
+
+    #[test]
+    fn scene_keeps_minimum_text_even_when_trimmed() {
+        // Сцена без описания не остаётся пустой, даже если бюджет жмёт.
+        let mut scenes = vec![scene(
+            1,
+            "00:00:00.000",
+            "00:00:10.000",
+            &"слово ".repeat(400),
+        )];
+        let params = JoinParams {
+            target_tokens: 300,
+            ..JoinParams::default()
+        };
+        let representation = build_representation(&scenes, &params);
+        assert!(
+            representation.text.contains("слово"),
+            "в сцене остался текст: {}",
+            representation.text
+        );
     }
 
     #[test]

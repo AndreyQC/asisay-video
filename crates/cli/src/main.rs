@@ -115,6 +115,7 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "search" => cmd_search(&args[1..]),
         "edit" => cmd_edit(&args[1..]),
         "desc" => cmd_desc(&args[1..]),
+        "rebuild" => cmd_rebuild(&args[1..]),
         other => Err(format!("неизвестная команда: {other} (см. help)")),
     }
 }
@@ -480,6 +481,10 @@ fn cmd_desc(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "--context требует значения".to_string())?;
                 agent.context_path = Some(PathBuf::from(value));
             }
+            "--only-missing" => {
+                // Продолжение после сбоя: описать только сцены без описания.
+                agent.only_missing = true;
+            }
             other if other.starts_with('-') => {
                 return Err(format!("неизвестная опция: {other}"));
             }
@@ -538,6 +543,58 @@ fn cmd_desc(args: &[String]) -> Result<(), String> {
     if stats.payload_bytes > 0 {
         println!("отправлено кадров: {} КБ", stats.payload_bytes / 1024);
     }
+    println!("результат: {}", out.display());
+    Ok(())
+}
+
+/// `rebuild [--out DIR] [--join-target-tokens N]`
+///
+/// Пересобрать представление и индекс по готовому слою сцен: видео заново
+/// не декодируется, модель не вызывается. Тот же механизм, что после правки
+/// сцены (REQ-00012), — им пересобираются и производные слои.
+fn cmd_rebuild(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut params = asisay_video_core::pipeline::RunParams::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--join-target-tokens" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--join-target-tokens требует значения".to_string())?;
+                let tokens: usize = value
+                    .parse()
+                    .map_err(|_| format!("--join-target-tokens: не число: {value}"))?;
+                if tokens < 100 {
+                    return Err("--join-target-tokens: должно быть не меньше 100".to_string());
+                }
+                params.join.target_tokens = tokens;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let summary = asisay_video_core::pipeline::rebuild_derived(&out, &params)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        summary.scenes, summary.utterances, summary.representation_tokens
+    );
     println!("результат: {}", out.display());
     Ok(())
 }

@@ -219,6 +219,8 @@ pub struct AgentParams {
     pub config_path: Option<PathBuf>,
     /// Явный путь к файлу контекста (иначе — из конфигурации).
     pub context_path: Option<PathBuf>,
+    /// Описывать только сцены без описания: продолжение после сбоя.
+    pub only_missing: bool,
 }
 
 impl AgentConfig {
