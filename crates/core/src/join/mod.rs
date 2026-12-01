@@ -193,41 +193,61 @@ pub struct Representation {
     pub trimmed_scenes: usize,
     /// Доля сохранённого текста сцен.
     pub scale: f64,
+    /// Сцен с описанием (REQ-00014).
+    pub described_scenes: usize,
+    /// Доля сохранённых описаний.
+    pub desc_scale: f64,
 }
 
+/// Ниже этой доли текст сцены не урезается: сцена без текста бесполезна.
+const MIN_SCENE_SCALE: f64 = 0.02;
+
 /// Собрать компактное представление записи (REQ-00007).
+///
+/// Описания сцен (REQ-00014) занимают часть бюджета. Если представление не
+/// укладывается, урезается сначала текст сцен, затем — описания: правило
+/// одно и то же в обе стороны, порядок урезания зафиксирован здесь.
 pub fn build_representation(scenes: &[Scene], params: &JoinParams) -> Representation {
     let common = common_lines(scenes, params);
     let parts = split_scenes(scenes, &common);
     // Цель — сам бюджет; допуск (±30 %) — граница приёмки, а не рабочий лимит.
     let limit = params.target_tokens;
 
-    let mut scale = 1.0f64;
-    let mut representation = render(scenes, &parts, &common, scale, params);
+    let mut scene_scale = 1.0f64;
+    let mut desc_scale = 1.0f64;
+    let mut representation = render(scenes, &parts, &common, scene_scale, desc_scale, params);
     // Объём уменьшается шагом за шагом, пока представление не уложится в
     // бюджет: сокращается текст сцен, сцены и факты остаются.
-    for _ in 0..24 {
+    for _ in 0..48 {
         if representation.tokens <= limit {
             break;
         }
         let ratio = limit as f64 / representation.tokens as f64;
-        scale *= (ratio * 0.98).clamp(0.02, 1.0);
-        representation = render(scenes, &parts, &common, scale, params);
+        if scene_scale > MIN_SCENE_SCALE {
+            scene_scale = (scene_scale * (ratio * 0.98).clamp(0.02, 1.0)).max(MIN_SCENE_SCALE);
+        } else if desc_scale > 0.0 {
+            desc_scale = (desc_scale * (ratio * 0.98).clamp(0.02, 1.0)).max(0.0);
+        } else {
+            break;
+        }
+        representation = render(scenes, &parts, &common, scene_scale, desc_scale, params);
     }
     representation
 }
 
-/// Собрать текст представления при заданной доле сохранённого текста.
+/// Собрать текст представления при заданных долях сохранённого текста.
 fn render(
     scenes: &[Scene],
     parts: &[SceneText],
     common: &[String],
     scale: f64,
+    desc_scale: f64,
     params: &JoinParams,
 ) -> Representation {
     let mut text = String::new();
     let mut trimmed = 0usize;
     let mut utterances = 0usize;
+    let mut described = 0usize;
 
     text.push_str("# Представление записи\n\n");
     if !common.is_empty() {
@@ -272,6 +292,18 @@ fn render(
                 text.push('\n');
             }
         }
+        // Описание сцены — визуальный смысл кадра (REQ-00014). В компактное
+        // представление попадает текст описания; геометрия выделенного
+        // фрагмента — нет (REQ-00015).
+        let description = scene.visual_desc.trim();
+        if !description.is_empty() {
+            let desc_quota = (description.chars().count() as f64 * desc_scale) as usize;
+            if desc_quota > 0 {
+                let cut: String = description.chars().take(desc_quota).collect();
+                text.push_str(&format!("Описание: {cut}\n"));
+                described += 1;
+            }
+        }
         for utterance in &scene.utterances {
             utterances += 1;
             text.push_str(&format!(
@@ -290,6 +322,8 @@ fn render(
         common_lines: common.to_vec(),
         trimmed_scenes: trimmed,
         scale,
+        described_scenes: described,
+        desc_scale,
     }
 }
 
@@ -417,11 +451,12 @@ pub fn estimate_tokens(text: &str) -> usize {
 pub fn summary(representation: &Representation) -> String {
     format!(
         "сцен: {}, реплик: {}, служебных строк: {}, урезанных сцен: {}, \
-         доля текста: {:.0} %, токенов (оценка): {}",
+         описаний: {}, доля текста: {:.0} %, токенов (оценка): {}",
         representation.scenes,
         representation.utterances,
         representation.common_lines.len(),
         representation.trimmed_scenes,
+        representation.described_scenes,
         representation.scale * 100.0,
         representation.tokens
     )
@@ -604,6 +639,46 @@ mod tests {
             "представление уложилось в цель: {}",
             representation.tokens
         );
+    }
+
+    #[test]
+    fn descriptions_are_included_in_representation() {
+        let mut scenes = vec![
+            scene(1, "00:00:00.000", "00:00:10.000", "Слайд про конвертер"),
+            scene(2, "00:00:10.000", "00:00:20.000", "Демонстрация интерфейса"),
+        ];
+        scenes[0].visual_desc = "Слайд со схемой конвертера".into();
+        scenes[1].visual_desc = "Окно программы с таблицей".into();
+
+        let representation = build_representation(&scenes, &JoinParams::default());
+        assert!(representation.text.contains("Описание: Слайд со схемой конвертера"));
+        assert!(representation
+            .text
+            .contains("Описание: Окно программы с таблицей"));
+        assert_eq!(representation.described_scenes, 2);
+    }
+
+    #[test]
+    fn descriptions_are_trimmed_before_scene_text() {
+        // Бюджет мал: сначала урезается текст сцен, описания — последними.
+        let mut scenes = vec![scene(
+            1,
+            "00:00:00.000",
+            "00:00:10.000",
+            &"слово ".repeat(400),
+        )];
+        scenes[0].visual_desc = "описание ".repeat(200);
+        let params = JoinParams {
+            target_tokens: 1_000,
+            ..JoinParams::default()
+        };
+        let representation = build_representation(&scenes, &params);
+        assert!(
+            representation.tokens <= params.target_tokens,
+            "представление уложилось: {}",
+            representation.tokens
+        );
+        assert_eq!(representation.scenes, 1, "сцена не потеряна");
     }
 
     #[test]

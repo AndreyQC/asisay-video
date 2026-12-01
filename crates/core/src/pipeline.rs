@@ -19,6 +19,7 @@ use std::path::Path;
 
 use asisay_video_format::{PipelineMeta, Scene, Transcript};
 
+use crate::agent::config::AgentParams;
 use crate::asr::AsrParams;
 use crate::frame::FrameParams;
 use crate::join::{JoinParams, JoinStats, Representation};
@@ -37,6 +38,8 @@ pub struct RunParams {
     pub asr: AsrParams,
     /// Параметры join'а и сборки представления.
     pub join: JoinParams,
+    /// Параметры агента описаний сцен.
+    pub agent: AgentParams,
 }
 
 impl Default for RunParams {
@@ -46,6 +49,7 @@ impl Default for RunParams {
             frame: FrameParams::default(),
             asr: AsrParams::default(),
             join: JoinParams::default(),
+            agent: AgentParams::default(),
         }
     }
 }
@@ -87,6 +91,8 @@ pub fn run_with_progress(
     let mut join_stats: Option<JoinStats> = None;
     let mut representation_tokens: Option<usize> = None;
     let mut index_built = false;
+    // Итог слоя описаний: пишется в метаданные (REQ-00009, REQ-00014).
+    let mut desc_stats: Option<crate::agent::desc::DescStats> = None;
     // Номера опорных кадров: из слоя детекта или из метаданных прошлого
     // прогона — слой кадров должен пересобираться отдельно (REQ-00009).
     let mut reference_indices: Vec<u64> = Vec::new();
@@ -199,6 +205,38 @@ pub fn run_with_progress(
                 crate::index::build_index(&scenes, &transcript, &meta, &index_path)?;
                 index_built = true;
             }
+            Stage::Desc => {
+                // Слой описаний пересобирается отдельно от остальных: он
+                // читает готовый слой сцен и кадры, декод, детект и OCR не
+                // повторяются (REQ-00009, REQ-00014).
+                if scenes.is_empty() {
+                    scenes = read_scenes(out)?;
+                }
+                if scenes.is_empty() {
+                    return Err(PipelineError::Invalid(
+                        "нет сцен для описаний: сначала выполни слои детекта и кадров \
+                         (--stages scene,frame)"
+                            .into(),
+                    ));
+                }
+                if transcript.utterances.is_empty() {
+                    transcript = read_transcript(out)?;
+                }
+                let stats = crate::agent::desc::run_desc(out, &params.agent, &params.join, sink)?;
+                if stats.skipped {
+                    eprintln!("asisay-video: слой описаний пропущен: {}", stats.reason);
+                } else {
+                    for failure in &stats.failures {
+                        eprintln!(
+                            "asisay-video: сцена {}: описание не получено: {}",
+                            failure.scene_id, failure.reason
+                        );
+                    }
+                }
+                desc_stats = Some(stats);
+                // Сцены перечитываются: описания записаны на диск.
+                scenes = read_scenes(out)?;
+            }
         }
         report(sink, Progress::finished(*stage, stage.title()));
 
@@ -212,6 +250,7 @@ pub fn run_with_progress(
             join_stats.as_ref(),
             representation_tokens,
             index_built,
+            desc_stats.as_ref(),
             &reference_indices,
         )?;
     }
@@ -310,6 +349,7 @@ fn write_state(
     join_stats: Option<&JoinStats>,
     representation_tokens: Option<usize>,
     index_built: bool,
+    desc_stats: Option<&crate::agent::desc::DescStats>,
     reference_indices: &[u64],
 ) -> Result<(), PipelineError> {
     // Метаданные дополняются, а не пересоздаются: пересборка одного слоя
@@ -424,6 +464,18 @@ fn write_state(
         meta.params.insert("index.path".into(), "index.db".into());
         meta.params
             .insert("index.engine".into(), "sqlite_fts5".into());
+    }
+    // Слой описаний: модель и итог — по ним результат воспроизводим
+    // (REQ-00009, REQ-00014).
+    if let Some(stats) = desc_stats {
+        meta.params
+            .insert("desc.scenes".into(), stats.scenes.to_string());
+        meta.params
+            .insert("desc.described".into(), stats.described.to_string());
+        meta.params.insert("desc.failed".into(), stats.failed.to_string());
+        if let Some(model) = &stats.model {
+            meta.models.insert("desc".into(), model.clone());
+        }
     }
     write_meta(out, &meta)
 }

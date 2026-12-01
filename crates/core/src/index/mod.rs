@@ -5,10 +5,12 @@
 //! работает, потому что диаризация обязательна (REQ-00010). Эмбеддинги
 //! для смысловых запросов — вне MVP.
 //!
-//! В индекс попадают два вида документов: текст кадра (`ocr`) и реплика
-//! (`speech`). У документа реплики есть спикер, у документа кадра — сцена,
-//! к которой относится текст. Ответ на запрос содержит ссылку на сцену:
-//! таймкод, кадр и совпавший текст (REQ-00008).
+//! В индекс попадают три вида документов: текст кадра (`ocr`), реплика
+//! (`speech`) и описание сцены (`desc`). У документа реплики есть спикер, у
+//! документа кадра — сцена, к которой относится текст. Ответ на запрос
+//! содержит ссылку на сцену: таймкод, кадр и совпавший текст (REQ-00008).
+//! Описание сцены — отдельный вид документов, чтобы по нему можно было
+//! искать (REQ-00014).
 
 use std::path::Path;
 
@@ -76,6 +78,20 @@ pub fn build_index(
                 ])
                 .map_err(sql_error)?;
             }
+            // Описание сцены — отдельный вид документов: по нему ищут
+            // визуальный смысл кадра (REQ-00014).
+            if !scene.visual_desc.trim().is_empty() {
+                insert.execute(params![
+                    scene.scene_id as i64,
+                    scene.t_start,
+                    scene.t_end,
+                    scene.frame,
+                    "desc",
+                    "",
+                    scene.visual_desc
+                ])
+                .map_err(sql_error)?;
+            }
             for utterance in &scene.utterances {
                 insert.execute(params![
                     scene.scene_id as i64,
@@ -105,6 +121,13 @@ pub fn build_index(
         insert
             .execute(params!["scenes", scenes.len().to_string()])
             .map_err(sql_error)?;
+        // Модели слоёв — по ним результат воспроизводим (REQ-00009):
+        // в том числе идентификатор модели описаний (REQ-00014).
+        for (name, model) in &meta.models {
+            insert
+                .execute(params![format!("model.{name}"), model])
+                .map_err(sql_error)?;
+        }
     }
 
     Ok(())
@@ -124,7 +147,7 @@ pub struct Hit {
     pub snippet: String,
     /// Спикер реплики; для текста кадра — пусто.
     pub speaker: String,
-    /// `ocr` — текст кадра, `speech` — реплика.
+    /// `ocr` — текст кадра, `speech` — реплика, `desc` — описание сцены.
     pub kind: String,
 }
 
@@ -375,6 +398,44 @@ mod tests {
         let path = temp_index("empty");
         let err = search("   ", &path).expect_err("пустой запрос");
         assert!(err.to_string().contains("пустой"));
+    }
+
+    #[test]
+    fn description_is_a_separate_document_kind() {
+        let path = temp_index("desc-kind");
+        let (mut scenes, transcript) = sample();
+        scenes[0].visual_desc = "Слайд со схемой конвертера из четырёх блоков".into();
+        let meta = PipelineMeta::default();
+        build_index(&scenes, &transcript, &meta, &path).expect("индекс построен");
+
+        let hits = search("схемой", &path).expect("поиск отработал");
+        let desc: Vec<&Hit> = hits.iter().filter(|hit| hit.kind == "desc").collect();
+        assert_eq!(desc.len(), 1, "описание найдено отдельным видом");
+        assert_eq!(desc[0].scene_id, 1, "у описания есть ссылка на сцену");
+        assert!(desc[0].frame.ends_with(".png"), "в ответе есть кадр");
+        assert!(desc[0].t_start.contains(':'), "в ответе есть таймкод");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn model_is_stored_in_index_meta() {
+        let path = temp_index("model-meta");
+        let (scenes, transcript) = sample();
+        let mut meta = PipelineMeta::default();
+        meta.models
+            .insert("desc".into(), "qwen36:35b-a3b-fp8".into());
+        build_index(&scenes, &transcript, &meta, &path).expect("индекс построен");
+
+        let connection = Connection::open(&path).expect("база открыта");
+        let value: String = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'model.desc'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("модель описаний в метаданных индекса");
+        assert_eq!(value, "qwen36:35b-a3b-fp8");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

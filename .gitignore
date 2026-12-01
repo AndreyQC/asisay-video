@@ -19,3 +19,9 @@ Thumbs.db
 
 # схемы разрешений Tauri — генерируются сборкой (tauri-build), в git не идут
 /src-tauri/gen
+
+# конфигурация агента описаний и контекст проекта — локальные файлы с
+# секретами (крипто-токены) и терминами записи; в git идут только шаблоны
+# asisay-video.example.yaml и project.example.yaml
+/asisay-video.yaml
+/project.yaml
