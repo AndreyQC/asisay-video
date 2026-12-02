@@ -7,6 +7,7 @@
 //! Раскладка слоёв — по [разбору прототипа](harness-ulid:
 //! 01M8BWHZ9R6M65C1JES64W55GH@personal-tasks) §9.
 
+pub mod agent;
 pub mod asr;
 pub mod edit;
 pub mod frame;
@@ -41,16 +42,19 @@ pub enum Stage {
     Join,
     /// Индекс и поиск (REQ-00008).
     Index,
+    /// Описания сцен (REQ-00014) — пересобираемый слой.
+    Desc,
 }
 
 impl Stage {
     /// Все слои в порядке выполнения.
-    pub const ALL: [Stage; 5] = [
+    pub const ALL: [Stage; 6] = [
         Stage::SceneDetect,
         Stage::FramesAndOcr,
         Stage::Asr,
         Stage::Join,
         Stage::Index,
+        Stage::Desc,
     ];
 
     /// Человекочитаемое имя слоя.
@@ -61,6 +65,7 @@ impl Stage {
             Stage::Asr => "ASR + диаризация",
             Stage::Join => "join сцена → реплики",
             Stage::Index => "индекс и поиск",
+            Stage::Desc => "описания сцен",
         }
     }
 
@@ -72,6 +77,7 @@ impl Stage {
             Stage::Asr => "asr",
             Stage::Join => "join",
             Stage::Index => "index",
+            Stage::Desc => "desc",
         }
     }
 
@@ -180,6 +186,7 @@ mod tests {
                 "ASR + диаризация",
                 "join сцена → реплики",
                 "индекс и поиск",
+                "описания сцен",
             ]
         );
     }

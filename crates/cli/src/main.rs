@@ -22,13 +22,18 @@ asisay-video — компактное, поисковое представлен
 
 КОМАНДЫ:
     run <VIDEO>            Обработать видеозапись: детект сцен, кадры + OCR,
-                           ASR + диаризация, join, индекс. Без интерактива.
+                           ASR + диаризация, join, индекс, описания сцен.
+                           Без интерактива.
     search <QUERY>         Полнотекстовый поиск по готовому представлению
-                           (по OCR и транскрипту), фильтр по спикеру.
-                           Опции: --out <DIR>, --speaker <S1>.
+                           (по OCR, описаниям и транскрипту), фильтр по
+                           спикеру. Опции: --out <DIR>, --speaker <S1>.
     edit <SCENE>          Править сцену: границы по времени и кадр.
                            Опции: --out <DIR>, --start <ТАЙМКОД>,
                            --end <ТАЙМКОД>, --frame <ПУТЬ>.
+    desc                  Построить описания сцен по готовому каталогу
+                           результата: видео заново не декодируется.
+                           Опции: --out <DIR>, --config <ПУТЬ>,
+                           --context <ПУТЬ>.
     stages                 Список слоёв пайплайна и их требования.
     version                Версия пайплайна.
     help                   Эта справка.
@@ -36,7 +41,7 @@ asisay-video — компактное, поисковое представлен
 ОПЦИИ run:
     --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
     --stages <СПИСОК>     Слои пайплайна через запятую: scene, frame, asr,
-                           join, index (по умолчанию все).
+                           join, index, desc (по умолчанию все).
     --asr-prompt <ТЕРМИНЫ> Термины домена для распознавания: XLSX|CSV|PicOS.
                            Нормализуют написание сокращений в тексте.
     --asr-model <ИМЯ>      Модель распознавания (по умолчанию large-v3-turbo).
@@ -47,7 +52,16 @@ asisay-video — компактное, поисковое представлен
     --asr-speaker-window <С>  Окно эмбеддинга голоса, с (по умолчанию 2).
     --asr-speaker-hop <С>   Шаг окна эмбеддинга, с (по умолчанию 1).
     --join-target-tokens <N>  Бюджет представления, токенов (по умолчанию 30000).
+    --agent-config <ПУТЬ>  Конфигурация моделей агента (по умолчанию
+                           asisay-video.yaml рядом с результатом или в
+                           текущем каталоге).
+    --agent-context <ПУТЬ> Файл контекста проекта: термины, участники, тема.
     --threads <N>          Потоков распознавания (по умолчанию — по ядрам).
+
+ОПЦИИ desc:
+    --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
+    --config <ПУТЬ>        Конфигурация моделей агента.
+    --context <ПУТЬ>       Файл контекста проекта.
 
 РЕЗУЛЬТАТ run:
     <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
@@ -62,6 +76,7 @@ asisay-video — компактное, поисковое представлен
     asisay-video run meeting.mp4 --out ./out --stages scene
     asisay-video search \"XLSX\" --out ./out
     asisay-video edit 12 --out ./out --start 00:12:00.000 --end 00:12:30.000
+    asisay-video desc --out ./out --config ./asisay-video.yaml
 ";
 
 fn main() -> ExitCode {
@@ -99,6 +114,8 @@ fn dispatch(args: &[String]) -> Result<(), String> {
         "run" => cmd_run(&args[1..]),
         "search" => cmd_search(&args[1..]),
         "edit" => cmd_edit(&args[1..]),
+        "desc" => cmd_desc(&args[1..]),
+        "rebuild" => cmd_rebuild(&args[1..]),
         other => Err(format!("неизвестная команда: {other} (см. help)")),
     }
 }
@@ -220,6 +237,20 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                 }
                 params.asr.num_threads = count;
             }
+            "--agent-config" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--agent-config требует значения".to_string())?;
+                params.agent.config_path = Some(PathBuf::from(value));
+            }
+            "--agent-context" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--agent-context требует значения".to_string())?;
+                params.agent.context_path = Some(PathBuf::from(value));
+            }
             other if other.starts_with('-') => {
                 return Err(format!("неизвестная опция: {other}"));
             }
@@ -307,6 +338,7 @@ fn parse_stages(value: &str) -> Result<Vec<Stage>, String> {
             "asr" => Stage::Asr,
             "join" => Stage::Join,
             "index" => Stage::Index,
+            "desc" => Stage::Desc,
             other => return Err(format!("неизвестный слой: {other}")),
         };
         stages.push(stage);
@@ -413,6 +445,157 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
         "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
         outcome.scenes, outcome.utterances, outcome.representation_tokens
     );
+    Ok(())
+}
+
+/// `desc [--out DIR] [--config PATH] [--context PATH]`
+///
+/// Слой описаний сцен (REQ-00014): читает готовый `scenes.jsonl` и кадры,
+/// обращается к vision-модели и записывает описание в сцену. Видео заново не
+/// декодируется — после описаний пересобираются представление и индекс.
+fn cmd_desc(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut agent = asisay_video_core::agent::AgentParams::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--config" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--config требует значения".to_string())?;
+                agent.config_path = Some(PathBuf::from(value));
+            }
+            "--context" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--context требует значения".to_string())?;
+                agent.context_path = Some(PathBuf::from(value));
+            }
+            "--only-missing" => {
+                // Продолжение после сбоя: описать только сцены без описания.
+                agent.only_missing = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    // Прогресс слоя описаний — в stderr, итог — в stdout (REQ-00013):
+    // прогон 121 сцены идёт десятки минут, без статуса он выглядит зависшим.
+    let printer = std::sync::Arc::new(std::sync::Mutex::new(progress::ProgressPrinter::new(
+        &[Stage::Desc],
+    )));
+    let sink: ProgressSink = {
+        let printer = printer.clone();
+        asisay_video_core::progress::sink(move |event: Progress| {
+            if let Ok(mut printer) = printer.lock() {
+                printer.print(&event);
+            }
+        })
+    };
+
+    let outcome = {
+        asisay_video_core::progress::emit(&sink, Progress::started(Stage::Desc, Stage::Desc.title()));
+        let outcome = asisay_video_core::agent::desc::run_desc(
+            &out,
+            &agent,
+            &asisay_video_core::pipeline::RunParams::default().join,
+            Some(&sink),
+        );
+        asisay_video_core::progress::emit(&sink, Progress::finished(Stage::Desc, Stage::Desc.title()));
+        outcome
+    };
+
+    if let Ok(printer) = printer.lock() {
+        printer.finish();
+    }
+    let stats = outcome.map_err(|e| e.to_string())?;
+
+    if stats.skipped {
+        println!("слой описаний пропущен: {}", stats.reason);
+        return Ok(());
+    }
+    for failure in &stats.failures {
+        println!("сцена {}: описание не получено: {}", failure.scene_id, failure.reason);
+    }
+    println!(
+        "описано сцен: {} из {} (ошибок: {})",
+        stats.described, stats.scenes, stats.failed
+    );
+    if let Some(model) = &stats.model {
+        println!("модель описаний: {model}");
+    }
+    if stats.payload_bytes > 0 {
+        println!("отправлено кадров: {} КБ", stats.payload_bytes / 1024);
+    }
+    println!("результат: {}", out.display());
+    Ok(())
+}
+
+/// `rebuild [--out DIR] [--join-target-tokens N]`
+///
+/// Пересобрать представление и индекс по готовому слою сцен: видео заново
+/// не декодируется, модель не вызывается. Тот же механизм, что после правки
+/// сцены (REQ-00012), — им пересобираются и производные слои.
+fn cmd_rebuild(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut params = asisay_video_core::pipeline::RunParams::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--join-target-tokens" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--join-target-tokens требует значения".to_string())?;
+                let tokens: usize = value
+                    .parse()
+                    .map_err(|_| format!("--join-target-tokens: не число: {value}"))?;
+                if tokens < 100 {
+                    return Err("--join-target-tokens: должно быть не меньше 100".to_string());
+                }
+                params.join.target_tokens = tokens;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let summary = asisay_video_core::pipeline::rebuild_derived(&out, &params)
+        .map_err(|e| e.to_string())?;
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        summary.scenes, summary.utterances, summary.representation_tokens
+    );
+    println!("результат: {}", out.display());
     Ok(())
 }
 

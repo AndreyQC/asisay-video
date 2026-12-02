@@ -233,16 +233,16 @@ mod tests {
         // Первый слой начался — процент ещё нулевой.
         let view = tracker.update(&Progress::started(Stage::SceneDetect, "детект сцен"));
         assert_eq!(view.stage_index, 0);
-        assert_eq!(view.stage_count, 5);
+        assert_eq!(view.stage_count, 6);
         assert_eq!(view.percent, 0.0);
 
-        // Первый слой завершён — пятая часть работы.
+        // Первый слой завершён — шестая часть работы.
         let view = tracker.update(&Progress::finished(Stage::SceneDetect, "детект сцен"));
-        assert!((view.percent - 20.0).abs() < 0.01, "процент: {}", view.percent);
+        assert!((view.percent - 16.67).abs() < 0.01, "процент: {}", view.percent);
 
-        // Второй слой на середине — 20 % + половина его доли.
+        // Второй слой на середине — 16,7 % + половина его доли.
         let view = tracker.update(&Progress::step(Stage::FramesAndOcr, 5, 10, "OCR кадра"));
-        assert!((view.percent - 30.0).abs() < 0.01, "процент: {}", view.percent);
+        assert!((view.percent - 25.0).abs() < 0.01, "процент: {}", view.percent);
         assert_eq!(view.done, 5);
         assert_eq!(view.total, 10);
     }
