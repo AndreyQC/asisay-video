@@ -395,6 +395,16 @@ python scripts/diar_analyze.py chunks ./out/embeddings.json --compare ./out/tran
 слияние пары кластеров с максимальным косинусом сумм векторов) и печатает
 распределение реплик по спикерам, перебор порога и отсечение окон-выбросов.
 
+Эталонный разбор делает сам код ядра — пример `diar_from_dump` читает дамп и
+считает то же разделение, что и пайплайн:
+
+```powershell
+cargo run --release --example diar_from_dump -p asisay-video-core -- ./out/embeddings.json ./out/transcript.json
+```
+
+Расхождение с `scripts/diar_analyze.py` (зеркало алгоритма на numpy) означает,
+что зеркало отстало от кода: сверяться нужно с примером.
+
 ## Представление и поиск
 
 Слой `join` собирает компактное представление `representation.md`: по

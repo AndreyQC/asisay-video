@@ -65,10 +65,30 @@ pub fn assign(
             &models.speaker.display().to_string(),
         )?;
     }
-    let labels = cluster(&embeddings, params);
-    let speakers = speakers_by_chunk(chunks.len(), &windows, &labels);
+    let chunk_of_window: Vec<usize> = windows.iter().map(|window| window.chunk).collect();
+    Ok(assign_from_embeddings(
+        &embeddings,
+        &chunk_of_window,
+        chunks.len(),
+        params,
+    ))
+}
 
-    Ok(speakers)
+/// Проставить спикеров кускам по готовым эмбеддингам окон.
+///
+/// Тот же путь, что и `assign`, но без распознавания речи: на вход —
+/// эмбеддинги окон и номера кусков. Используется для разбора дампа
+/// (`--dump-embeddings`): правка кластеризации проверяется за секунды, без
+/// повторного прогона ASR.
+pub fn assign_from_embeddings(
+    embeddings: &[Option<Vec<f32>>],
+    chunk_of_window: &[usize],
+    chunk_count: usize,
+    params: &AsrParams,
+) -> Vec<String> {
+    let mut labels = cluster(embeddings, params);
+    limit_speakers(embeddings, &mut labels, params);
+    speakers_by_chunk(chunk_count, chunk_of_window, &labels)
 }
 
 /// Выгрузить эмбеддинги окон и куски речи в JSON.
@@ -285,10 +305,10 @@ fn cluster(embeddings: &[Option<Vec<f32>>], params: &AsrParams) -> Vec<Option<us
         let Some((score, left, right)) = best else {
             break;
         };
-        // Слияние идёт, пока кластеров больше лимита, — иначе голосов
-        // окажется больше, чем помещается в запись.
-        let over_limit = alive.len() > params.max_speakers.max(1);
-        if score < params.speaker_threshold && !over_limit {
+        // Слияние — только по порогу сходства. Лимит спикеров применяется
+        // после кластеризации (`limit_speakers`): пока он участвовал здесь,
+        // длинная запись схлопывалась в один голос (задача 20261129_653).
+        if score < params.speaker_threshold {
             break;
         }
 
@@ -319,6 +339,70 @@ fn cluster(embeddings: &[Option<Vec<f32>>], params: &AsrParams) -> Vec<Option<us
     labels
 }
 
+/// Ограничить число спикеров после кластеризации.
+///
+/// Кластеры сливаются только по порогу сходства; лимит `max_speakers`
+/// применяется к результату: пока спикеров больше лимита, самый малый
+/// поглощается ближайшим к нему (по косинусу сумм векторов).
+///
+/// Раньше лимит участвовал в самом слиянии (`cluster`): пока живых кластеров
+/// было больше лимита, слияние шло независимо от сходства. На эталонной
+/// записи 2199 окон стягивались в один кластер — 99,7 % реплик у одного
+/// спикера (задача 20261129_653).
+fn limit_speakers(
+    embeddings: &[Option<Vec<f32>>],
+    labels: &mut [Option<usize>],
+    params: &AsrParams,
+) {
+    let limit = params.max_speakers.max(1);
+
+    // Суммы векторов и размеры кластеров.
+    let mut sums: Vec<Vec<f32>> = Vec::new();
+    let mut sizes: Vec<usize> = Vec::new();
+    for (embedding, label) in embeddings.iter().zip(labels.iter()) {
+        let (Some(vector), Some(cluster)) = (embedding, label) else {
+            continue;
+        };
+        if sums.len() <= *cluster {
+            sums.resize_with(cluster + 1, Vec::new);
+            sizes.resize(cluster + 1, 0);
+        }
+        if sums[*cluster].is_empty() {
+            sums[*cluster] = vec![0.0; vector.len()];
+        }
+        for (index, value) in vector.iter().enumerate() {
+            sums[*cluster][index] += value;
+        }
+        sizes[*cluster] += 1;
+    }
+
+    let mut alive: Vec<usize> = (0..sums.len()).filter(|&cluster| sizes[cluster] > 0).collect();
+    while alive.len() > limit {
+        let Some(&smallest) = alive.iter().min_by_key(|&&cluster| sizes[cluster]) else {
+            break;
+        };
+        let mut best: Option<(f32, usize)> = None;
+        for &other in &alive {
+            if other == smallest {
+                continue;
+            }
+            let score = cosine(&sums[smallest], &sums[other]);
+            if best.map(|(current, _)| score > current).unwrap_or(true) {
+                best = Some((score, other));
+            }
+        }
+        let Some((_, target)) = best else { break };
+        for label in labels.iter_mut() {
+            if *label == Some(smallest) {
+                *label = Some(target);
+            }
+        }
+        sizes[target] += sizes[smallest];
+        sizes[smallest] = 0;
+        alive.retain(|&cluster| cluster != smallest);
+    }
+}
+
 /// Спикер куска — большинство голосов его окон.
 ///
 /// Номера спикеров назначаются по порядку первого появления среди самих
@@ -326,13 +410,13 @@ fn cluster(embeddings: &[Option<Vec<f32>>], params: &AsrParams) -> Vec<Option<us
 /// получает — иначе в нумерации были бы пропуски.
 fn speakers_by_chunk(
     chunk_count: usize,
-    windows: &[Window],
+    chunk_of_window: &[usize],
     labels: &[Option<usize>],
 ) -> Vec<String> {
     let mut votes: Vec<Vec<(usize, usize)>> = vec![Vec::new(); chunk_count];
-    for (window, label) in windows.iter().zip(labels.iter()) {
+    for (chunk, label) in chunk_of_window.iter().zip(labels.iter()) {
         let Some(cluster) = label else { continue };
-        let counts = &mut votes[window.chunk];
+        let counts = &mut votes[*chunk];
         match counts.iter_mut().find(|(id, _)| *id == *cluster) {
             Some((_, count)) => *count += 1,
             None => counts.push((*cluster, 1)),
@@ -393,12 +477,51 @@ fn cosine(a: &[f32], b: &[f32]) -> f32 {
 mod tests {
     use super::*;
 
-    fn window(chunk: usize) -> Window {
-        Window {
-            chunk,
-            offset: 0,
-            samples: vec![0.0; 16000],
+    /// Регрессия: кластеризация не сливает кластеры ниже порога
+    /// (задача 20261129_653).
+    ///
+    /// Раньше лимит спикеров участвовал в самом слиянии: пока живых
+    /// кластеров было больше лимита, слияние шло независимо от сходства, и
+    /// на длинной записи материал стягивался в один голос. Теперь слияние
+    /// идёт только по порогу, а лимит применяется после кластеризации.
+    ///
+    /// Геометрия: 12 групп по 20 окон, внутри группы векторы почти
+    /// совпадают, между группами — ортогональны (сходство ниже порога).
+    /// Старое поведение стягивало 12 групп в 4 (лимит сработал), новое
+    /// сохраняет все 12.
+    #[test]
+    fn cluster_respects_threshold_over_speaker_limit() {
+        use std::collections::HashSet;
+
+        let params = AsrParams {
+            speaker_threshold: 0.45,
+            max_speakers: 4,
+            ..AsrParams::default()
+        };
+        let groups = 12;
+        let per_group = 20;
+        // Детерминированный шум (LCG): тест-регрессия не должна зависеть от RNG.
+        let mut seed: u32 = 0x1234_5678;
+        let mut jitter = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            ((seed >> 8) as f32 / 16_777_216.0) * 0.1 - 0.05
+        };
+        let mut embeddings: Vec<Option<Vec<f32>>> = Vec::new();
+        for group in 0..groups {
+            let mut base = vec![0.0f32; groups];
+            base[group] = 1.0;
+            for _ in 0..per_group {
+                let vector: Vec<f32> = base.iter().map(|value| value + jitter()).collect();
+                embeddings.push(Some(normalize(&vector)));
+            }
         }
+
+        let labels = cluster(&embeddings, &params);
+        let distinct = labels.iter().flatten().collect::<HashSet<_>>().len();
+        assert_eq!(
+            distinct, groups,
+            "кластеры не должны сливаться ниже порога — лимит спикеров не причина"
+        );
     }
 
     #[test]
@@ -426,9 +549,9 @@ mod tests {
 
     #[test]
     fn chunk_speaker_is_majority_of_windows() {
-        let windows = vec![window(0), window(0), window(1)];
+        let chunk_of_window = vec![0, 0, 1];
         let labels = vec![Some(0), Some(0), Some(1)];
-        let speakers = speakers_by_chunk(2, &windows, &labels);
+        let speakers = speakers_by_chunk(2, &chunk_of_window, &labels);
         assert_eq!(speakers, vec!["S1".to_string(), "S2".to_string()]);
     }
 
