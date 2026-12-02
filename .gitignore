@@ -4,6 +4,7 @@
 *.ilk
 .DS_Store
 Thumbs.db
+__pycache__/
 
 # локальные артефакты калибровки и отладочные дампы
 /probe_out
