@@ -1,0 +1,74 @@
+# Пример конфигурации агента описаний сцен (REQ-00014).
+#
+# Скопируй в `asisay-video.yaml` рядом с каталогом результата (или укажи
+# путь через `--agent-config` / переменную `ASISAY_AGENT_CONFIG`).
+#
+# Секреты в конфигурации не хранятся: `base_url` и `api_key` — только
+# крипто-токены вида `crypto__<ENV>__<шифрованное значение>`. Ключ Fernet
+# лежит в переменной окружения, имя которой записано в самом токене.
+# Текстовый ключ в этом файле — ошибка конфигурации, а не рабочий вариант.
+
+llm:
+  # Модель по умолчанию: описание сцен и текстовые задачи.
+  default_model: qwen36-vision
+
+  models:
+    # Vision-модель: понимает картинку кадра.
+    qwen36-vision:
+      label: "Qwen3.6 35B-A3B FP8"
+      base_url: "crypto__ENVOS_CRYPTO_04__<шифрованный адрес шлюза>"
+      model: "qwen36:35b-a3b-fp8"
+      api_key: "crypto__ENVOS_CRYPTO_04__<шифрованный ключ>"
+      # 0 — воспроизводимый результат: тот же прогон даёт тот же текст.
+      temperature: 0
+      # Запас на reasoning_content: у reasoning-моделей часть бюджета уходит
+      # в рассуждение, и при малом лимите content приходит пустым.
+      max_tokens: 4096
+      context_limit: 128000
+      timeout_ms: 180000
+      capabilities:
+        streaming: true
+        json_mode: true
+        vision: true
+      # Периметр: perimeter — корпоративный контур, local — локальный,
+      # external — внешний интернет (запрещён без agent.allow_external).
+      data_scope: perimeter
+
+    # Текстовая модель: сведение терминов, итоги.
+    minimax-text:
+      label: "MiniMax M2"
+      base_url: "crypto__ENVOS_CRYPTO_04__<шифрованный адрес шлюза>"
+      model: "minimax-m2"
+      api_key: "crypto__ENVOS_CRYPTO_04__<шифрованный ключ>"
+      temperature: 0
+      max_tokens: 4096
+      context_limit: 110000
+      timeout_ms: 180000
+      capabilities:
+        streaming: true
+        json_mode: true
+        vision: false
+      data_scope: perimeter
+
+agent:
+  # Отправка данных во внешний интернет запрещена по умолчанию.
+  allow_external: false
+
+  context:
+    # Файл контекста проекта: термины, участники, тема.
+    # Относительный путь считается от каталога конфигурации.
+    path: "project.yaml"
+    # Окно реплик вокруг сцены, секунд.
+    utterance_window_s: 60
+    # Свой системный промпт (`.md`) — не задан, используется встроенный.
+    # system_prompt_path: "prompts/desc.md"
+    # Свой шаблон пользовательского сообщения — не задан, встроенный.
+    # user_template_path: "prompts/scene.md"
+
+  desc:
+    # Модель описаний; не задана — берётся llm.default_model.
+    # model: "qwen36-vision"
+    # Ширина кадра перед отправкой, пикселей (0 — не ужимать).
+    frame_max_width: 1280
+    # Качество JPEG кадра: 1…100.
+    frame_jpeg_quality: 80

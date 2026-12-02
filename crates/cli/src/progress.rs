@@ -87,7 +87,7 @@ mod tests {
         assert!(line.contains('░'), "полоса нарисована: {line}");
         assert!(line.contains('%'), "процент показан: {line}");
         assert!(line.contains("детект сцен"), "этап назван: {line}");
-        assert!(line.contains("1/5"), "номер этапа показан: {line}");
+        assert!(line.contains("1/6"), "номер этапа показан: {line}");
     }
 
     #[test]
@@ -105,7 +105,7 @@ mod tests {
     #[test]
     fn finished_stage_fills_the_bar() {
         let line = line_for(&Progress::finished(Stage::SceneDetect, "детект сцен"));
-        assert!(line.contains("20%"), "процент этапа: {line}");
+        assert!(line.contains("17%"), "процент этапа: {line}");
     }
 
     #[test]

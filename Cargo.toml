@@ -15,8 +15,9 @@ asisay-video-format = { path = "crates/format" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Растровая обработка кадров: grayscale-буфер, апскейл lanczos, запись PNG.
-# Только PNG — без кодеков и без внешних зависимостей.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# JPEG нужен только для отправки кадра в модель: PNG 1080p весит 1,8 МБ,
+# в base64 это ~2,5 МБ на запрос (REQ-00014).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # OCR: PaddleOCR в ONNX — только локальные модели, без внешних DLL и без сети.
 paddleocr_rs_onnx = "0.2.8"
 # ASR + диаризация: sherpa-onnx (Whisper, silero VAD, speaker embeddings).
@@ -26,6 +27,20 @@ sherpa-onnx = { version = "2.0.3", default-features = false, features = ["shared
 # Индекс и полнотекстовый поиск: SQLite FTS5 (REQ-00008).
 # bundled — SQLite собирается из исходников, внешняя библиотека не нужна.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+# Агент описаний сцен (REQ-00014): HTTP к корпоративному шлюзу.
+# blocking — ядро пайплайна синхронное; native-tls — на Windows это schannel
+# из системы, без C-тулчейна (как в vasyavig).
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
+# Конфигурация моделей и контекст проекта — YAML.
+serde_yaml = "0.9"
+# Fernet (AES-128-CBC + HMAC-SHA256) — расшифровка секретов из конфигурации.
+# Только чистые крейты, без системного OpenSSL.
+aes = "0.8"
+cbc = { version = "0.1", features = ["alloc"] }
+hmac = "0.12"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.10"
 
 [profile.release]
 opt-level = 3
