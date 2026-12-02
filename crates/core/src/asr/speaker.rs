@@ -12,7 +12,10 @@
 //! реплики: кластеры нумеруются по порядку первого появления.
 
 use std::collections::HashMap;
+use std::path::Path;
 
+use asisay_video_format::format_timecode;
+use serde_json::json;
 use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
 use crate::PipelineError;
@@ -25,6 +28,8 @@ use super::AsrParams;
 struct Window {
     /// Индекс куска, которому принадлежит окно.
     chunk: usize,
+    /// Начало окна внутри куска, в отсчётах.
+    offset: usize,
     /// Отсчёты окна.
     samples: Vec<f32>,
 }
@@ -50,10 +55,97 @@ pub fn assign(
     }
 
     let embeddings = compute_embeddings(&windows, params, models)?;
+    if let Some(path) = params.speaker_dump_embeddings.as_deref() {
+        dump_embeddings(
+            path,
+            chunks,
+            &windows,
+            &embeddings,
+            params,
+            &models.speaker.display().to_string(),
+        )?;
+    }
     let labels = cluster(&embeddings, params);
     let speakers = speakers_by_chunk(chunks.len(), &windows, &labels);
 
     Ok(speakers)
+}
+
+/// Выгрузить эмбеддинги окон и куски речи в JSON.
+///
+/// Задача 20261129_653: разделение голосов на длинной записи проверяется
+/// сейчас только полным прогоном ASR (≈20–25 мин на эталонной записи).
+/// С дампом кластеризация пересчитывается офлайн за секунды: меняются порог,
+/// отсечение выбросов и вес коротких окон — прогон не повторяется.
+///
+/// Формат: `params` (пороги кластеризации), `chunks` (куски речи с
+/// таймкодами), `windows` (окно → кусок, таймкод окна, вектор).
+fn dump_embeddings(
+    path: &Path,
+    chunks: &[SpeechChunk],
+    windows: &[Window],
+    embeddings: &[Option<Vec<f32>>],
+    params: &AsrParams,
+    model: &str,
+) -> Result<(), PipelineError> {
+    let rate = super::SAMPLE_RATE as f64;
+    let chunk_values: Vec<_> = chunks
+        .iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let start = chunk.start as f64 / rate;
+            let end = (chunk.start + chunk.samples.len()) as f64 / rate;
+            json!({
+                "i": i,
+                "t_start": format_timecode(start),
+                "t_end": format_timecode(end),
+            })
+        })
+        .collect();
+
+    let window_values: Vec<_> = windows
+        .iter()
+        .zip(embeddings.iter())
+        .enumerate()
+        .map(|(i, (window, embedding))| {
+            let start = chunks
+                .get(window.chunk)
+                .map(|chunk| (chunk.start + window.offset) as f64 / rate)
+                .unwrap_or(0.0);
+            json!({
+                "i": i,
+                "chunk": window.chunk,
+                "t_start": format_timecode(start),
+                "vec": embedding,
+            })
+        })
+        .collect();
+
+    let dump = json!({
+        "model": model,
+        "sample_rate": super::SAMPLE_RATE,
+        "params": {
+            "window_s": params.speaker_window_s,
+            "hop_s": params.speaker_hop_s,
+            "threshold": params.speaker_threshold,
+            "max_speakers": params.max_speakers,
+        },
+        "chunks": chunk_values,
+        "windows": window_values,
+    });
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                PipelineError::Io(format!("не удалось создать каталог для дампа: {err}"))
+            })?;
+        }
+    }
+    let text = serde_json::to_string(&dump)
+        .map_err(|err| PipelineError::Io(format!("не удалось подготовить дамп: {err}")))?;
+    std::fs::write(path, text)
+        .map_err(|err| PipelineError::Io(format!("не удалось записать дамп эмбеддингов: {err}")))?;
+    Ok(())
 }
 
 /// Спикер по умолчанию, когда голос определить не удалось.
@@ -78,6 +170,7 @@ fn build_windows(chunks: &[SpeechChunk], params: &AsrParams) -> Vec<Window> {
         if len <= window {
             windows.push(Window {
                 chunk: index,
+                offset: 0,
                 samples: chunk.samples.clone(),
             });
             continue;
@@ -90,6 +183,7 @@ fn build_windows(chunks: &[SpeechChunk], params: &AsrParams) -> Vec<Window> {
             }
             windows.push(Window {
                 chunk: index,
+                offset: start,
                 samples: chunk.samples[start..end].to_vec(),
             });
             if end == len {
@@ -302,6 +396,7 @@ mod tests {
     fn window(chunk: usize) -> Window {
         Window {
             chunk,
+            offset: 0,
             samples: vec![0.0; 16000],
         }
     }
@@ -380,5 +475,49 @@ mod tests {
             vec![Some(0), Some(1), Some(0)],
             "номера — по порядку первого появления"
         );
+    }
+
+    #[test]
+    fn dump_writes_windows_and_chunks() {
+        let chunks = vec![SpeechChunk {
+            start: 16_000,
+            samples: vec![0.0; 32_000],
+        }];
+        let windows = vec![Window {
+            chunk: 0,
+            offset: 16_000,
+            samples: vec![0.0; 16_000],
+        }];
+        let embeddings = vec![Some(vec![0.1, 0.2, 0.3])];
+        let path = std::env::temp_dir().join(format!(
+            "asisay-dump-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        let params = AsrParams::default();
+
+        dump_embeddings(
+            &path,
+            &chunks,
+            &windows,
+            &embeddings,
+            &params,
+            "3dspeaker",
+        )
+        .expect("дамп пишется");
+
+        let text = std::fs::read_to_string(&path).expect("дамп читается");
+        let dump: serde_json::Value = serde_json::from_str(&text).expect("дамп — валидный JSON");
+        // f32 → f64 в JSON даёт погрешность, поэтому сравниваем с допуском.
+        let threshold = dump["params"]["threshold"].as_f64().expect("порог");
+        assert!((threshold - 0.45).abs() < 1e-6, "порог: {threshold}");
+        assert_eq!(dump["chunks"].as_array().expect("куски").len(), 1);
+        assert_eq!(dump["windows"].as_array().expect("окна").len(), 1);
+        assert_eq!(dump["windows"][0]["chunk"], 0);
+        assert_eq!(dump["windows"][0]["t_start"], "00:00:02.000");
+        let third = dump["windows"][0]["vec"][2].as_f64().expect("третья компонента");
+        assert!((third - 0.3).abs() < 1e-6, "компонента: {third}");
+
+        std::fs::remove_file(&path).ok();
     }
 }

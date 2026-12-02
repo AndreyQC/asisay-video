@@ -376,6 +376,25 @@ Runtime и не линкуется вместе с `ort` из OCR-крейта. 
 Речь короче 0,8 с в реплику не попадает: щелчки и шум не должны становиться
 фрагментами транскрипта.
 
+#### Разбор диаризации офлайн
+
+Правка порога и алгоритма разделения голосов иначе проверяется только
+полным прогоном ASR (≈20–25 мин на эталонной записи). Опция
+`--dump-embeddings <ПУТЬ>` выгружает эмбеддинги окон и куски речи в JSON,
+и дальше разделение пересчитывается офлайн за секунды:
+
+```powershell
+asisay-video run meeting.mp4 --out ./out --stages asr --dump-embeddings ./out/embeddings.json
+python scripts/diar_analyze.py stats  ./out/embeddings.json
+python scripts/diar_analyze.py sweep  ./out/embeddings.json --from 0.30 --to 0.80
+python scripts/diar_analyze.py filter ./out/embeddings.json --cutoff 0.35
+python scripts/diar_analyze.py chunks ./out/embeddings.json --compare ./out/transcript.json
+```
+
+Анализатор повторяет алгоритм `crates/core/src/asr/speaker.rs` (агломеративное
+слияние пары кластеров с максимальным косинусом сумм векторов) и печатает
+распределение реплик по спикерам, перебор порога и отсечение окон-выбросов.
+
 ## Представление и поиск
 
 Слой `join` собирает компактное представление `representation.md`: по

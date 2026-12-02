@@ -51,6 +51,8 @@ asisay-video — компактное, поисковое представлен
                            0..1 (по умолчанию 0.45).
     --asr-speaker-window <С>  Окно эмбеддинга голоса, с (по умолчанию 2).
     --asr-speaker-hop <С>   Шаг окна эмбеддинга, с (по умолчанию 1).
+    --dump-embeddings <ПУТЬ>  Выгрузить эмбеддинги окон речи в JSON — разбор
+                           кластеризации офлайн, без повторного прогона ASR.
     --join-target-tokens <N>  Бюджет представления, токенов (по умолчанию 30000).
     --agent-config <ПУТЬ>  Конфигурация моделей агента (по умолчанию
                            asisay-video.yaml рядом с результатом или в
@@ -210,6 +212,13 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     return Err("--asr-speaker-hop: должно быть больше 0".to_string());
                 }
                 params.asr.speaker_hop_s = hop;
+            }
+            "--dump-embeddings" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--dump-embeddings требует значения".to_string())?;
+                params.asr.speaker_dump_embeddings = Some(PathBuf::from(value));
             }
             "--join-target-tokens" => {
                 i += 1;
