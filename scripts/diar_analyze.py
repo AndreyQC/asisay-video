@@ -7,13 +7,22 @@
 
 Алгоритм кластеризации — зеркало `crates/core/src/asr/speaker.rs`:
 агломеративное слияние пары кластеров с максимальным косинусом сумм
-векторов, пока сходство не ниже порога; при превышении лимита спикеров
-слияние принудительное.
+векторов, пока сходство не ниже порога. Лимит спикеров применяется ПОСЛЕ
+кластеризации: пока спикеров больше лимита, самый малый кластер поглощается
+ближайшим по сходству (задача 20261129_653 — раньше лимит участвовал в самом
+слиянии, и длинная запись схлопывалась в один голос).
 
-    python scripts/diar_analyze.py stats  <dump.json>
-    python scripts/diar_analyze.py sweep  <dump.json> [--from 0.30 --to 0.80 --step 0.01]
-    python scripts/diar_analyze.py filter <dump.json> --cutoff 0.35
-    python scripts/diar_analyze.py chunks <dump.json> [--compare transcript.json]
+Зеркало повторяет АЛГОРИТМ, но не обязано совпадать с Rust до спикера: код
+копит суммы векторов в f32, зеркало — в f64, а агломеративное слияние
+расходится при почти равных парах-кандидатах. Зеркало годится для перебора
+гипотез (порог, отсечение выбросов); итоговые числа — по примеру
+`crates/core/examples/diar_from_dump.rs`, который считает настоящим кодом.
+
+    python scripts/diar_analyze.py stats   <dump.json>
+    python scripts/diar_analyze.py sweep   <dump.json> [--from 0.30 --to 0.80 --step 0.01]
+    python scripts/diar_analyze.py filter  <dump.json> --cutoff 0.35
+    python scripts/diar_analyze.py chunks  <dump.json> [--compare transcript.json]
+    python scripts/diar_analyze.py clusters <dump.json>
 """
 
 from __future__ import annotations
@@ -53,11 +62,15 @@ def cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / denom)
 
 
-def cluster(matrix: np.ndarray, threshold: float, max_speakers: int) -> np.ndarray:
-    """Метки кластеров для каждого вектора (зеркало `cluster()` в Rust)."""
+def cluster(matrix: np.ndarray, threshold: float) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """Метки кластеров для каждого вектора (зеркало `cluster()` в Rust).
+
+    Слияние — только по порогу сходства. Возвращает метки, суммы векторов
+    кластеров и список живых кластеров.
+    """
     count = matrix.shape[0]
     if count == 0:
-        return np.zeros(0, dtype=int)
+        return np.zeros(0, dtype=int), np.zeros((0, 0)), []
 
     sums = matrix.astype(np.float64).copy()
     owner_cluster = np.arange(count)
@@ -76,20 +89,53 @@ def cluster(matrix: np.ndarray, threshold: float, max_speakers: int) -> np.ndarr
         right = int(alive[right_pos])
         score = float(gram[left_pos, right_pos])
 
-        over_limit = alive.size > max(1, max_speakers)
-        if score < threshold and not over_limit:
+        if score < threshold:
             break
 
         sums[left] += sums[right]
         owner_cluster[owner_cluster == right] = left
         alive = alive[alive != right]
 
-    return owner_cluster
+    return owner_cluster, sums, [int(cluster) for cluster in alive]
 
 
-def speaker_labels(
-    matrix: np.ndarray, chunk_index: list[int], labels: np.ndarray, chunk_count: int
-) -> list[str]:
+def limit_speakers(matrix: np.ndarray, labels: np.ndarray, sums: np.ndarray,
+                   alive: list[int], max_speakers: int) -> np.ndarray:
+    """Ограничить число спикеров после кластеризации (зеркало `limit_speakers`).
+
+    Пока спикеров больше лимита, самый малый кластер поглощается ближайшим
+    к нему по косинусу сумм векторов.
+    """
+    limit = max(1, max_speakers)
+    sizes = {cluster: 0 for cluster in alive}
+    for label in labels:
+        cluster = int(label)
+        if cluster in sizes:
+            sizes[cluster] += 1
+
+    alive = list(alive)
+    while len(alive) > limit:
+        smallest = min(alive, key=lambda cluster: sizes[cluster])
+        best: tuple[float, int] | None = None
+        for other in alive:
+            if other == smallest:
+                continue
+            score = cosine(sums[smallest], sums[other])
+            if best is None or score > best[0]:
+                best = (score, other)
+        if best is None:
+            break
+        target = best[1]
+        labels[labels == smallest] = target
+        sums[target] = sums[target] + sums[smallest]
+        sizes[target] += sizes[smallest]
+        alive.remove(smallest)
+
+    return labels
+
+
+def speaker_labels(chunk_index: list[int], labels: np.ndarray,
+                   chunk_count: int) -> list[str]:
     """Спикер куска — большинство голосов его окон (зеркало `speakers_by_chunk`)."""
     votes: list[Counter] = [Counter() for _ in range(chunk_count)]
     for chunk, label in zip(chunk_index, labels):
@@ -108,11 +154,19 @@ def speaker_labels(
     return speakers
 
 
+def split(matrix: np.ndarray, chunk_index: list[int], threshold: float,
+          max_speakers: int, chunk_count: int):
+    """Полный расчёт разделения: кластеризация → лимит → спикеры кусков."""
+    labels, sums, alive = cluster(matrix, threshold)
+    labels = limit_speakers(matrix, labels, sums, alive, max_speakers)
+    speakers = speaker_labels(chunk_index, labels, chunk_count)
+    return labels, speakers
+
+
 def report(dump: dict, matrix: np.ndarray, chunk_index: list[int], threshold: float,
            max_speakers: int, label: str) -> list[str]:
-    labels = cluster(matrix, threshold, max_speakers)
     chunk_count = len(dump["chunks"])
-    speakers = speaker_labels(matrix, chunk_index, labels, chunk_count)
+    labels, speakers = split(matrix, chunk_index, threshold, max_speakers, chunk_count)
     counts = Counter(speakers)
     print(f"\n=== {label}")
     print(f"  окон: {matrix.shape[0]}, порог: {threshold}, лимит спикеров: {max_speakers}")
@@ -129,7 +183,7 @@ def report(dump: dict, matrix: np.ndarray, chunk_index: list[int], threshold: fl
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=["stats", "sweep", "filter", "chunks"])
+    parser.add_argument("command", choices=["stats", "sweep", "filter", "chunks", "clusters"])
     parser.add_argument("dump")
     parser.add_argument("--from", dest="start", type=float, default=0.30)
     parser.add_argument("--to", dest="end", type=float, default=0.80)
@@ -174,8 +228,8 @@ def main(argv: list[str] | None = None) -> int:
         step = args.step if args.step > 0 else 0.01
         value = args.start
         while value <= args.end + 1e-9:
-            labels = cluster(matrix, value, max_speakers)
-            speakers = speaker_labels(matrix, chunk_index, labels, len(dump["chunks"]))
+            labels, speakers = split(matrix, chunk_index, value, max_speakers,
+                                     len(dump["chunks"]))
             counts = Counter(speakers)
             biggest = counts.most_common(1)[0][1] if counts else 0
             share = biggest / max(1, len(dump["chunks"])) * 100
@@ -217,6 +271,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"\nсверка с {args.compare}: совпало {same} из "
                   f"{len(transcript['utterances'])} реплик")
+        return 0
+
+    if args.command == "clusters":
+        labels, sums, alive = cluster(matrix, threshold)
+        labels = limit_speakers(matrix, labels, sums, alive, max_speakers)
+        speakers = speaker_labels(chunk_index, labels, len(dump["chunks"]))
+        reps = Counter(speakers)
+        # Победитель каждого куска — кластер, по которому счётчик спикера и ведётся.
+        winner_of_chunk: list[int | None] = []
+        votes: list[Counter] = [Counter() for _ in range(len(dump["chunks"]))]
+        for chunk, label in zip(chunk_index, labels):
+            votes[chunk][int(label)] += 1
+        for counts in votes:
+            winner_of_chunk.append(
+                max(counts.items(), key=lambda item: item[1])[0] if counts else None
+            )
+        cluster_of_speaker: dict[str, int] = {}
+        for name, winner in zip(speakers, winner_of_chunk):
+            if winner is not None:
+                cluster_of_speaker.setdefault(name, winner)
+        # Сколько окон у каждого кластера.
+        windows_per_cluster = Counter(int(label) for label in labels)
+        print(f"кластеров: {len(alive)}, спикеров: {len(reps)}")
+        for name, count in reps.most_common():
+            cluster_id = cluster_of_speaker.get(name, -1)
+            windows = windows_per_cluster.get(cluster_id, 0)
+            nearest = ""
+            if cluster_id >= 0 and len(alive) > 1:
+                best = max(
+                    (cosine(sums[cluster_id], sums[other]), other)
+                    for other in alive if other != cluster_id
+                )
+                nearest = f"  ближайший кластер: cos={best[0]:.3f}"
+            print(f"  {name}: реплик {count}, окон {windows}{nearest}")
         return 0
 
     return 1
