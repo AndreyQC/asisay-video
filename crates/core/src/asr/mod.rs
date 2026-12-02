@@ -101,6 +101,15 @@ pub struct AsrParams {
     /// каждый кусок до полных 30 с: на эталонной записи прогон занимает
     /// 114 с вместо 75 с. Оставлено как запасной вариант.
     pub whisper_tail_paddings: i32,
+    /// Куда выгрузить эмбеддинги окон речи (JSON) — для офлайн-разбора
+    /// кластеризации.
+    ///
+    /// Задача 20261129_653: правка порога и алгоритма разделения голосов
+    /// иначе проверяется только полным прогоном ASR (≈20–25 мин на эталон).
+    /// С дампом эмбеддинги пересчитываются офлайн за секунды.
+    ///
+    /// `None` — не выгружать (обычный режим).
+    pub speaker_dump_embeddings: Option<PathBuf>,
 }
 
 impl Default for AsrParams {
@@ -123,6 +132,7 @@ impl Default for AsrParams {
             max_speakers: 8,
             max_tokens_per_second: 12,
             whisper_tail_paddings: 1_000,
+            speaker_dump_embeddings: None,
         }
     }
 }
