@@ -34,6 +34,9 @@ asisay-video — компактное, поисковое представлен
                            результата: видео заново не декодируется.
                            Опции: --out <DIR>, --config <ПУТЬ>,
                            --context <ПУТЬ>.
+    regress               Сравнить результат прогона с эталонным снапшотом:
+                           расхождения перечисляются, регрессия — код 1.
+                           Опции: --out <DIR>, --against <DIR>, --update.
     stages                 Список слоёв пайплайна и их требования.
     version                Версия пайплайна.
     help                   Эта справка.
@@ -65,6 +68,11 @@ asisay-video — компактное, поисковое представлен
     --config <ПУТЬ>        Конфигурация моделей агента.
     --context <ПУТЬ>       Файл контекста проекта.
 
+ОПЦИИ regress:
+    --out <DIR>            Каталог результата прогона для сравнения.
+    --against <DIR>        Каталог эталонного снапшота.
+    --update               Перезаписать эталон артефактами прогона из --out.
+
 РЕЗУЛЬТАТ run:
     <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
     <DIR>/transcript.json  Реплики: время, спикер, текст.
@@ -81,21 +89,36 @@ asisay-video — компактное, поисковое представлен
     asisay-video desc --out ./out --config ./asisay-video.yaml
 ";
 
+/// Ошибка команды: код возврата и сообщение.
+///
+/// Код 2 — ошибка выполнения команды, код 1 — расхождение с эталоном
+/// (регрессия): отчёт при этом печатается в stdout.
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+impl From<String> for CliError {
+    fn from(message: String) -> Self {
+        Self { code: 2, message }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match dispatch(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("asisay-video: {err}");
-            ExitCode::from(2)
+            eprintln!("asisay-video: {}", err.message);
+            ExitCode::from(err.code)
         }
     }
 }
 
-fn dispatch(args: &[String]) -> Result<(), String> {
+fn dispatch(args: &[String]) -> Result<(), CliError> {
     let Some(command) = args.first() else {
         eprint!("{USAGE}");
-        return Err("не указана команда".to_string());
+        return Err("не указана команда".to_string().into());
     };
 
     match command.as_str() {
@@ -113,12 +136,13 @@ fn dispatch(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        "run" => cmd_run(&args[1..]),
-        "search" => cmd_search(&args[1..]),
-        "edit" => cmd_edit(&args[1..]),
-        "desc" => cmd_desc(&args[1..]),
-        "rebuild" => cmd_rebuild(&args[1..]),
-        other => Err(format!("неизвестная команда: {other} (см. help)")),
+        "run" => cmd_run(&args[1..]).map_err(CliError::from),
+        "search" => cmd_search(&args[1..]).map_err(CliError::from),
+        "edit" => cmd_edit(&args[1..]).map_err(CliError::from),
+        "desc" => cmd_desc(&args[1..]).map_err(CliError::from),
+        "regress" => cmd_regress(&args[1..]),
+        "rebuild" => cmd_rebuild(&args[1..]).map_err(CliError::from),
+        other => Err(format!("неизвестная команда: {other} (см. help)").into()),
     }
 }
 
@@ -454,6 +478,75 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
         "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
         outcome.scenes, outcome.utterances, outcome.representation_tokens
     );
+    Ok(())
+}
+
+/// `regress --out DIR --against DIR [--update]`
+///
+/// Сравнить результат прогона с эталонным снапшотом. Расхождения
+/// перечисляются, а не «молча проходят»: тексты реплик и таймкоды
+/// сравниваются строго, OCR — с допуском, распределение реплик по спикерам —
+/// с допуском (эмбеддинги окон считает многопочный ONNX, и на пограничных
+/// репликах прогоны расходятся).
+///
+/// Код возврата: 0 — расхождений нет, 1 — регрессия, 2 — ошибка.
+fn cmd_regress(args: &[String]) -> Result<(), CliError> {
+    let mut out: Option<PathBuf> = None;
+    let mut against: Option<PathBuf> = None;
+    let mut update = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = Some(PathBuf::from(value));
+            }
+            "--against" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--against требует значения".to_string())?;
+                against = Some(PathBuf::from(value));
+            }
+            "--update" => {
+                update = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}").into());
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}").into());
+            }
+        }
+        i += 1;
+    }
+
+    let out = out.ok_or_else(|| "regress требует --out".to_string())?;
+    let against = against.ok_or_else(|| "regress требует --against".to_string())?;
+
+    if update {
+        let written = asisay_video_core::regress::update_snapshot(&out, &against)?;
+        println!("эталон обновлён: {}", against.display());
+        for name in &written {
+            println!("  {name}");
+        }
+        return Ok(());
+    }
+
+    let tolerance = asisay_video_core::regress::Tolerance::default();
+    let report = asisay_video_core::regress::compare(&out, &against, &tolerance)?;
+    println!("сравнение с эталоном: {}", against.display());
+    print!("{}", report.render());
+    if !report.is_ok() {
+        return Err(CliError {
+            code: 1,
+            message: format!("регрессия: {} расхождений", report.regressions.len()),
+        });
+    }
     Ok(())
 }
 
