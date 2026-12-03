@@ -19,6 +19,7 @@
 //! сокращения распознаются верно» — при этом сохраняется.
 
 pub mod audio;
+pub mod cluster;
 pub mod models;
 pub mod speaker;
 pub mod vad;

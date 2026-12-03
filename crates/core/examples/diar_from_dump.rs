@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::time::Instant;
 
 use asisay_video_core::asr::speaker::assign_from_embeddings;
 use asisay_video_core::asr::AsrParams;
@@ -22,6 +23,7 @@ fn main() {
     };
     let transcript_path = args.next();
 
+    let parse_started = Instant::now();
     let raw = fs::read_to_string(&dump_path).expect("дамп читается");
     let dump: serde_json::Value = serde_json::from_str(&raw).expect("дамп — валидный JSON");
 
@@ -61,8 +63,14 @@ fn main() {
         "порог: {}, лимит спикеров: {}",
         params.speaker_threshold, params.max_speakers
     );
+    println!("чтение дампа: {:.2} с", parse_started.elapsed().as_secs_f64());
 
+    let started = Instant::now();
     let speakers = assign_from_embeddings(&embeddings, &chunk_of_window, chunk_count, &params);
+    println!(
+        "разделение голосов: {:.2} с",
+        started.elapsed().as_secs_f64()
+    );
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for speaker in &speakers {
