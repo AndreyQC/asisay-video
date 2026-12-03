@@ -20,6 +20,7 @@ use sherpa_onnx::{SpeakerEmbeddingExtractor, SpeakerEmbeddingExtractorConfig};
 
 use crate::PipelineError;
 
+use super::cluster::{cluster, cosine};
 use super::models::AsrModels;
 use super::vad::SpeechChunk;
 use super::AsrParams;
@@ -254,91 +255,11 @@ fn compute_embeddings(
     Ok(embeddings)
 }
 
-/// Кластеризовать эмбеддинги по сходству голосов.
+
+/// Кластеризация эмбеддингов — в модуле `cluster`: там же матрица сходств,
+/// которая снимает кубическую сложность перебора пар (задача 20261202_746).
+/// Здесь осталось то, что относится к речи: куски, окна, эмбеддинги.
 ///
-/// Агломеративная кластеризация: сначала каждое окно — отдельный кластер,
-/// затем похожие кластеры сливаются, пока сходство выше порога. Так результат
-/// не зависит от порядка окон: жадный «первого совпадения» алгоритм
-/// закреплял за голосом первое случайное окно и дробил запись на лишние
-/// спикеры.
-///
-/// Кластеры заполняются в порядке появления, поэтому их номера совпадают с
-/// порядком первого появления голоса в записи.
-fn cluster(embeddings: &[Option<Vec<f32>>], params: &AsrParams) -> Vec<Option<usize>> {
-    let mut labels: Vec<Option<usize>> = vec![None; embeddings.len()];
-
-    // Векторы с номерами окон: окна без эмбеддинга в кластеризации не участвуют.
-    let mut vectors: Vec<Vec<f32>> = Vec::new();
-    let mut owners: Vec<usize> = Vec::new();
-    for (index, embedding) in embeddings.iter().enumerate() {
-        if let Some(vector) = embedding {
-            vectors.push(vector.clone());
-            owners.push(index);
-        }
-    }
-    if vectors.is_empty() {
-        return labels;
-    }
-
-    let count = vectors.len();
-    let mut sums: Vec<Vec<f32>> = vectors.clone();
-    // Номер окна, на котором кластер появился впервые — по нему нумерируются спикеры.
-    let mut first: Vec<usize> = owners.clone();
-    // Кластер, в котором сейчас находится каждый вектор.
-    let mut owner_cluster: Vec<usize> = (0..count).collect();
-    let mut alive: Vec<usize> = (0..count).collect();
-
-    loop {
-        if alive.len() <= 1 {
-            break;
-        }
-        // Ищем самую похожую пару кластеров.
-        let mut best: Option<(f32, usize, usize)> = None;
-        for (position, &left) in alive.iter().enumerate() {
-            for &right in alive.iter().skip(position + 1) {
-                let score = cosine(&sums[left], &sums[right]);
-                if best.map(|(current, _, _)| score > current).unwrap_or(true) {
-                    best = Some((score, left, right));
-                }
-            }
-        }
-        let Some((score, left, right)) = best else {
-            break;
-        };
-        // Слияние — только по порогу сходства. Лимит спикеров применяется
-        // после кластеризации (`limit_speakers`): пока он участвовал здесь,
-        // длинная запись схлопывалась в один голос (задача 20261129_653).
-        if score < params.speaker_threshold {
-            break;
-        }
-
-        let merged = std::mem::take(&mut sums[right]);
-        for (index, value) in merged.iter().enumerate() {
-            sums[left][index] += value;
-        }
-        first[left] = first[left].min(first[right]);
-        for cluster in owner_cluster.iter_mut() {
-            if *cluster == right {
-                *cluster = left;
-            }
-        }
-        alive.retain(|&cluster| cluster != right);
-    }
-
-    // Номера кластеров — по порядку первого появления.
-    let mut order = alive.clone();
-    order.sort_by_key(|&cluster| first[cluster]);
-    let mut number = vec![usize::MAX; count];
-    for (index, &cluster) in order.iter().enumerate() {
-        number[cluster] = index;
-    }
-    for (position, &owner) in owners.iter().enumerate() {
-        labels[owner] = Some(number[owner_cluster[position]]);
-    }
-
-    labels
-}
-
 /// Ограничить число спикеров после кластеризации.
 ///
 /// Кластеры сливаются только по порогу сходства; лимит `max_speakers`
@@ -449,7 +370,7 @@ fn speakers_by_chunk(
 }
 
 /// Нормировать вектор по длине.
-fn normalize(vector: &[f32]) -> Vec<f32> {
+pub(super) fn normalize(vector: &[f32]) -> Vec<f32> {
     let norm: f32 = vector.iter().map(|v| v * v).sum::<f32>().sqrt();
     if norm <= f32::EPSILON {
         return vector.to_vec();
@@ -457,95 +378,13 @@ fn normalize(vector: &[f32]) -> Vec<f32> {
     vector.iter().map(|v| v / norm).collect()
 }
 
-/// Косинусное сходство векторов.
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
-    }
-    if na <= f32::EPSILON || nb <= f32::EPSILON {
-        return 0.0;
-    }
-    dot / (na.sqrt() * nb.sqrt())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Регрессия: кластеризация не сливает кластеры ниже порога
-    /// (задача 20261129_653).
-    ///
-    /// Раньше лимит спикеров участвовал в самом слиянии: пока живых
-    /// кластеров было больше лимита, слияние шло независимо от сходства, и
-    /// на длинной записи материал стягивался в один голос. Теперь слияние
-    /// идёт только по порогу, а лимит применяется после кластеризации.
-    ///
-    /// Геометрия: 12 групп по 20 окон, внутри группы векторы почти
-    /// совпадают, между группами — ортогональны (сходство ниже порога).
-    /// Старое поведение стягивало 12 групп в 4 (лимит сработал), новое
-    /// сохраняет все 12.
-    #[test]
-    fn cluster_respects_threshold_over_speaker_limit() {
-        use std::collections::HashSet;
 
-        let params = AsrParams {
-            speaker_threshold: 0.45,
-            max_speakers: 4,
-            ..AsrParams::default()
-        };
-        let groups = 12;
-        let per_group = 20;
-        // Детерминированный шум (LCG): тест-регрессия не должна зависеть от RNG.
-        let mut seed: u32 = 0x1234_5678;
-        let mut jitter = || {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            ((seed >> 8) as f32 / 16_777_216.0) * 0.1 - 0.05
-        };
-        let mut embeddings: Vec<Option<Vec<f32>>> = Vec::new();
-        for group in 0..groups {
-            let mut base = vec![0.0f32; groups];
-            base[group] = 1.0;
-            for _ in 0..per_group {
-                let vector: Vec<f32> = base.iter().map(|value| value + jitter()).collect();
-                embeddings.push(Some(normalize(&vector)));
-            }
-        }
 
-        let labels = cluster(&embeddings, &params);
-        let distinct = labels.iter().flatten().collect::<HashSet<_>>().len();
-        assert_eq!(
-            distinct, groups,
-            "кластеры не должны сливаться ниже порога — лимит спикеров не причина"
-        );
-    }
-
-    #[test]
-    fn similar_vectors_share_cluster() {
-        let a = normalize(&[1.0, 0.0, 0.0]);
-        let b = normalize(&[0.99, 0.1, 0.0]);
-        let c = normalize(&[0.0, 1.0, 0.0]);
-        let params = AsrParams {
-            speaker_threshold: 0.9,
-            ..AsrParams::default()
-        };
-        let labels = cluster(&[Some(a), Some(b), Some(c)], &params);
-        assert_eq!(labels[0], Some(0));
-        assert_eq!(labels[1], Some(0), "похожий голос — тот же кластер");
-        assert_eq!(labels[2], Some(1), "другой голос — новый кластер");
-    }
-
-    #[test]
-    fn missing_embedding_leaves_label_empty() {
-        let params = AsrParams::default();
-        let labels = cluster(&[None, Some(vec![1.0, 0.0])], &params);
-        assert_eq!(labels[0], None);
-        assert_eq!(labels[1], Some(0));
-    }
 
     #[test]
     fn chunk_speaker_is_majority_of_windows() {
@@ -555,50 +394,8 @@ mod tests {
         assert_eq!(speakers, vec!["S1".to_string(), "S2".to_string()]);
     }
 
-    #[test]
-    fn cosine_of_orthogonal_vectors_is_zero() {
-        let a = [1.0, 0.0];
-        let b = [0.0, 1.0];
-        assert!(cosine(&a, &b).abs() < 1e-6);
-        assert!((cosine(&a, &a) - 1.0).abs() < 1e-6);
-    }
 
-    #[test]
-    fn partition_does_not_depend_on_window_order() {
-        let params = AsrParams {
-            speaker_threshold: 0.9,
-            ..AsrParams::default()
-        };
-        let a = normalize(&[1.0, 0.0, 0.0]);
-        let b = normalize(&[0.99, 0.1, 0.0]);
-        let c = normalize(&[0.0, 1.0, 0.0]);
-        let forward = cluster(
-            &[Some(a.clone()), Some(b.clone()), Some(c.clone())],
-            &params,
-        );
-        let backward = cluster(&[Some(c), Some(b), Some(a)], &params);
 
-        assert_eq!(forward[0], forward[1], "похожие голоса — один кластер");
-        assert_ne!(forward[0], forward[2], "другой голос — отдельный кластер");
-        assert_eq!(backward[1], backward[2], "порядок окон не меняет разбиение");
-        assert_ne!(backward[0], backward[1]);
-    }
-
-    #[test]
-    fn speaker_numbers_follow_first_appearance() {
-        let params = AsrParams {
-            speaker_threshold: 0.9,
-            ..AsrParams::default()
-        };
-        let a = normalize(&[1.0, 0.0, 0.0]);
-        let c = normalize(&[0.0, 1.0, 0.0]);
-        let labels = cluster(&[Some(a.clone()), Some(c.clone()), Some(a)], &params);
-        assert_eq!(
-            labels,
-            vec![Some(0), Some(1), Some(0)],
-            "номера — по порядку первого появления"
-        );
-    }
 
     #[test]
     fn dump_writes_windows_and_chunks() {
