@@ -541,6 +541,7 @@ pub(crate) fn make_scene(id: u32, start: &str, end: &str, ocr: &str, utt: usize)
         utterances: vec![make_utterance(start, "S1", "речь"); utt],
         motion: "static".to_string(),
         hash: "0000000000000000".to_string(),
+        ..Default::default()
     }
 }
 

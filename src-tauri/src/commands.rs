@@ -532,6 +532,7 @@ mod tests {
             }],
             motion: "static".into(),
             hash: "0".into(),
+            ..Default::default()
         };
         let view = scene_view(&scene);
         assert_eq!(view.scene_id, 7);

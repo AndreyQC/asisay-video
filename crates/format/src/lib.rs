@@ -3,7 +3,8 @@
 //! Требования: REQ-00006 (транскрипт в собственной JSON-разметке),
 //! REQ-00007 (join «сцена → реплики», состав записи сцены),
 //! REQ-00009 (версия пайплайна в метаданных), REQ-00010 (спикер у
-//! каждой реплики).
+//! каждой реплики), REQ-00015 (ручное распознавание текста в выделенном
+//! фрагменте кадра: ROI, результаты и геометрия блоков).
 
 use std::collections::BTreeMap;
 
@@ -32,11 +33,67 @@ pub struct Transcript {
     pub utterances: Vec<Utterance>,
 }
 
+/// Прямоугольник выделения на кадре сцены (ROI) — пиксели исходного кадра.
+///
+/// Выделение одно на сцену и общее для двух задач: что написано в области и
+/// что в ней показано (REQ-00015). В компактное представление не попадает.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Roi {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Roi {
+    /// Пересекает ли прямоугольник блок текста (блок целиком внутри ROI).
+    pub fn covers(&self, x: f32, y: f32, width: f32, height: f32) -> bool {
+        let (rx, ry) = (self.x, self.y);
+        let (rw, rh) = (self.width, self.height);
+        x >= rx && y >= ry && x + width <= rx + rw && y + height <= ry + rh
+    }
+}
+
+/// Результат распознавания текста в выделенной области (REQ-00015).
+///
+/// `engine` — чем получен текст: `paddleocr_rs_onnx` (локальный OCR кропа),
+/// `qwen36:35b-a3b-fp8` (корпоративная модель как усиление) или `manual`
+/// (введён вручную).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OcrRegion {
+    /// Выделение, к которому относится результат.
+    pub roi: Roi,
+    pub text: String,
+    pub engine: String,
+    /// Уверенность движка; у ручного результата — `None`.
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    /// Дата получения результата (ISO-8601).
+    pub created: String,
+}
+
+/// Блок текста, распознанный машиной, — с геометрией и уверенностью.
+///
+/// Раньше геометрия считалась движком OCR и отбрасывалась при записи сцены;
+/// теперь блоки сохраняются, чтобы сопоставлять выделение с уже
+/// распознанным текстом (REQ-00015).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextBlock {
+    pub text: String,
+    pub confidence: f32,
+    /// Левая граница блока, пиксели кадра.
+    pub x: f32,
+    /// Верхняя граница блока, пиксели кадра.
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Запись сцены — одна строка `scenes.jsonl`.
 ///
 /// Направление join'а «сцена → реплики»: описания принадлежат сцене
 /// (REQ-00007), поэтому реплики вложены в сцену, а не наоборот.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub scene_id: u32,
     pub t_start: Timecode,
@@ -55,6 +112,15 @@ pub struct Scene {
     pub motion: String,
     /// Хеш кадра — для отслеживания пересборки слоёв (REQ-00009).
     pub hash: String,
+    /// Выделенный фокус сцены (REQ-00015): общий для текста и описания.
+    #[serde(default)]
+    pub roi: Option<Roi>,
+    /// Результаты ручного распознавания в выделенных областях (REQ-00015).
+    #[serde(default)]
+    pub ocr_regions: Vec<OcrRegion>,
+    /// Машинные блоки OCR с геометрией (REQ-00015).
+    #[serde(default)]
+    pub ocr_blocks: Vec<TextBlock>,
 }
 
 /// Метаданные представления: версия пайплайна и параметры моделей.
@@ -144,6 +210,7 @@ mod tests {
             }],
             motion: "static".into(),
             hash: "9f2a".into(),
+            ..Default::default()
         };
         let line = serde_json::to_string(&scene).expect("сериализуется");
         assert!(line.contains("\"scene_id\":42"));
@@ -164,8 +231,96 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: "0".into(),
+            ..Default::default()
         };
         let line = serde_json::to_string(&scene).expect("сериализуется");
         assert!(line.contains("\"utterances\":[]"));
+    }
+
+    #[test]
+    fn scene_reads_artifact_written_before_roi_fields() {
+        // Артефакт, записанный до REQ-00015: новых полей нет — чтение не
+        // падает, данные не теряются.
+        let legacy = r#"{
+            "scene_id": 7,
+            "t_start": "00:10:00.000",
+            "t_end": "00:10:12.500",
+            "frame": "frames/s007.png",
+            "ocr_text": "Заголовок слайда",
+            "visual_desc": "Слайд с таблицей",
+            "utterances": [
+                {"t_start": "00:10:01.000", "t_end": "00:10:03.000", "speaker": "S1", "text": "здесь говорит спикер"}
+            ],
+            "motion": "static",
+            "hash": "ab12"
+        }"#;
+        let scene: Scene = serde_json::from_str(legacy).expect("старый артефакт читается");
+        assert_eq!(scene.scene_id, 7);
+        assert_eq!(scene.ocr_text, "Заголовок слайда");
+        assert_eq!(scene.utterances.len(), 1);
+        assert!(scene.roi.is_none());
+        assert!(scene.ocr_regions.is_empty());
+        assert!(scene.ocr_blocks.is_empty());
+    }
+
+    #[test]
+    fn scene_carries_roi_regions_and_blocks() {
+        let roi = Roi {
+            x: 100.0,
+            y: 200.0,
+            width: 400.0,
+            height: 120.0,
+        };
+        let scene = Scene {
+            scene_id: 42,
+            t_start: "00:23:14.200".into(),
+            t_end: "00:23:41.000".into(),
+            frame: "frames/s042.png".into(),
+            ocr_text: "Создать\nБыстрая".into(),
+            visual_desc: String::new(),
+            utterances: Vec::new(),
+            motion: "static".into(),
+            hash: "9f2a".into(),
+            roi: Some(roi),
+            ocr_regions: vec![OcrRegion {
+                roi,
+                text: "Создать отчёт".into(),
+                engine: "paddleocr_rs_onnx".into(),
+                confidence: Some(0.87),
+                created: "2026-12-04T16:00:00Z".into(),
+            }],
+            ocr_blocks: vec![TextBlock {
+                text: "Создать".into(),
+                confidence: 0.91,
+                x: 110.0,
+                y: 210.0,
+                width: 120.0,
+                height: 30.0,
+            }],
+        };
+        let line = serde_json::to_string(&scene).expect("сериализуется");
+        assert!(line.contains("\"roi\""));
+        assert!(line.contains("\"ocr_regions\""));
+        assert!(line.contains("\"ocr_blocks\""));
+        let back: Scene = serde_json::from_str(&line).expect("десериализуется");
+        assert_eq!(back.roi, Some(roi));
+        assert_eq!(back.ocr_regions.len(), 1);
+        assert_eq!(back.ocr_blocks.len(), 1);
+    }
+
+    #[test]
+    fn roi_covers_only_fully_contained_blocks() {
+        let roi = Roi {
+            x: 100.0,
+            y: 100.0,
+            width: 200.0,
+            height: 100.0,
+        };
+        // Блок целиком внутри выделения.
+        assert!(roi.covers(120.0, 120.0, 50.0, 20.0));
+        // Блок выходит за границу выделения — не перекрыт целиком.
+        assert!(!roi.covers(120.0, 120.0, 250.0, 20.0));
+        // Блок левее и выше.
+        assert!(!roi.covers(10.0, 10.0, 20.0, 20.0));
     }
 }

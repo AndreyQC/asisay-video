@@ -370,6 +370,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: String::new(),
+            ..Default::default()
         };
         let window = utterances_window(&transcript, &scene, 60);
         assert!(window.contains("рядом"));
@@ -390,6 +391,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: String::new(),
+            ..Default::default()
         }];
         crate::pipeline::write_scenes(&dir, &scenes).expect("сцены записаны");
 

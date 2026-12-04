@@ -28,6 +28,10 @@ use paddleocr_rs_onnx::{OcrEngine, TextRegion};
 
 use crate::PipelineError;
 
+/// Блок текста с геометрией — тип артефакта, живёт в формате, чтобы его
+/// можно было положить в запись сцены (REQ-00015).
+pub use asisay_video_format::TextBlock;
+
 /// Каталог моделей по умолчанию: `models/ocr` в корне репозитория.
 pub const DEFAULT_MODELS_DIR: &str = "models/ocr";
 
@@ -108,19 +112,6 @@ pub fn ensure_models(dir: &Path) -> Result<OcrModels, PipelineError> {
              Каталог задаётся переменной {MODELS_DIR_ENV} (по умолчанию {DEFAULT_MODELS_DIR})"
         ))
     })
-}
-
-/// Распознанный блок текста с его положением на кадре.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TextBlock {
-    pub text: String,
-    pub confidence: f32,
-    /// Левая граница блока, пиксели кадра.
-    pub x: f32,
-    /// Верхняя граница блока, пиксели кадра.
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
 }
 
 /// Распознать текст на кадре: детекция блоков и чтение каждого по кропу.

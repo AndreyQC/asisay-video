@@ -546,6 +546,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: String::new(),
+            ..Default::default()
         }
     }
 

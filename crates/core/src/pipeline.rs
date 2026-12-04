@@ -678,6 +678,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: "abc".into(),
+            ..Default::default()
         }];
         write_scenes(&dir, &scenes).expect("сцены записаны");
         let back = read_scenes(&dir).expect("сцены прочитаны");
