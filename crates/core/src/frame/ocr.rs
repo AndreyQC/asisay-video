@@ -120,13 +120,29 @@ pub fn ensure_models(dir: &Path) -> Result<OcrModels, PipelineError> {
 pub fn recognize(engine: &OcrEngine, frame: &Path) -> Result<Vec<TextBlock>, PipelineError> {
     let image = image::open(frame)
         .map_err(|e| PipelineError::Io(format!("чтение кадра {}: {e}", frame.display())))?;
+    recognize_image(engine, &image, MIN_CONFIDENCE)
+}
+
+/// Распознать текст на готовом изображении — детекция блоков и чтение каждого
+/// по кропу.
+///
+/// Отдельная функция для выделенного фрагмента кадра (REQ-00015): там
+/// изображение уже вырезано, а не лежит в файле. Порог `min_confidence`
+/// задаётся вызывающим: для фрагмента он ниже, чтобы слабый текст не
+/// отбрасывался молча, а попадал в оценку уверенности и решал, звать ли
+/// модель.
+pub fn recognize_image(
+    engine: &OcrEngine,
+    image: &image::DynamicImage,
+    min_confidence: f32,
+) -> Result<Vec<TextBlock>, PipelineError> {
     let regions = engine
-        .detect_text_regions(&image)
+        .detect_text_regions(image)
         .map_err(|e| PipelineError::Invalid(format!("детекция текста не отработала: {e}")))?;
 
     let mut blocks = Vec::with_capacity(regions.len());
     for region in &regions {
-        let Some(crop) = crop_of(&image, region) else {
+        let Some(crop) = crop_of(image, region) else {
             continue;
         };
         let local = TextRegion {
@@ -137,7 +153,7 @@ pub fn recognize(engine: &OcrEngine, frame: &Path) -> Result<Vec<TextBlock>, Pip
             continue;
         };
         let text = decoded.text.trim();
-        if text.is_empty() || decoded.score < MIN_CONFIDENCE {
+        if text.is_empty() || decoded.score < min_confidence {
             continue;
         }
         blocks.push(TextBlock {

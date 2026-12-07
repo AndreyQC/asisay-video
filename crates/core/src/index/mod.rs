@@ -66,7 +66,10 @@ pub fn build_index(
             )
             .map_err(sql_error)?;
         for scene in &scenes {
-            if !scene.ocr_text.trim().is_empty() {
+            // Эффективный текст: машинные блоки, перекрытые ручным
+            // распознаванием, заменены ручным текстом (REQ-00015).
+            let ocr_text = crate::region::effective_text(scene);
+            if !ocr_text.trim().is_empty() {
                 insert.execute(params![
                     scene.scene_id as i64,
                     scene.t_start,
@@ -74,7 +77,7 @@ pub fn build_index(
                     scene.frame,
                     "ocr",
                     "",
-                    scene.ocr_text
+                    ocr_text
                 ])
                 .map_err(sql_error)?;
             }

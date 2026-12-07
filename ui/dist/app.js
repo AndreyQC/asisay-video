@@ -14,6 +14,12 @@ const state = {
   scenes: [],
   activeScene: null,
   running: false,
+  // Выделение на кадре активной сцены, пиксели файла кадра.
+  roi: null,
+  // Чем получен последний распознанный текст и с какой уверенностью.
+  regionEngine: null,
+  regionConfidence: null,
+  regionText: null,
 };
 
 // --- Хелперы ---------------------------------------------------------------
@@ -241,10 +247,29 @@ async function selectScene(id) {
   const frames = await invoke("list_frames", { out: state.out });
 
   el("detail").innerHTML = `
-    <img class="frame" src="${frame}" alt="Кадр сцены ${scene.sceneId}" />
+    <div class="frame-wrap" id="frame-wrap">
+      <img class="frame" id="frame-img" src="${frame}" alt="Кадр сцены ${scene.sceneId}" />
+      <div class="roi-box" id="roi-box" hidden></div>
+    </div>
     <div class="block">
       <h3>Текст кадра</h3>
       <div class="ocr-text">${escapeHtml(scene.ocrText || "—")}</div>
+    </div>
+    <div class="block">
+      <h3>Фрагмент кадра</h3>
+      <p class="hint">
+        Выдели рамку мышью по кадру — распознается текст только этого места.
+        Модели уходит кроп выделения, а не кадр целиком.
+      </p>
+      <div class="row">
+        <button class="primary" id="roi-recognize" type="button" disabled>Распознать фрагмент</button>
+        <button id="roi-save" type="button" disabled>Сохранить</button>
+        <button id="roi-rollback" type="button" disabled>Откатить</button>
+      </div>
+      <textarea id="roi-text" class="roi-text" rows="3" spellcheck="false"
+        placeholder="Распознанный текст фрагмента"></textarea>
+      <div id="roi-meta" class="roi-meta"></div>
+      <div id="roi-error" class="edit-error"></div>
     </div>
     <div class="block">
       <h3>Реплики</h3>
@@ -297,6 +322,219 @@ async function selectScene(id) {
     </div>`;
 
   el("edit-form").addEventListener("submit", saveEdit);
+  initRegion(scene);
+}
+
+// --- Фрагмент кадра (REQ-00015) --------------------------------------------
+//
+// Выделение задаётся мышью по кадру и переводится в пиксели файла кадра:
+// именно в этой системе лежат блоки машинного OCR, поэтому ручной текст
+// сопоставляется с машинным без пересчёта.
+
+function initRegion(scene) {
+  const img = el("frame-img");
+  const wrap = el("frame-wrap");
+  const box = el("roi-box");
+  const button = el("roi-recognize");
+  let drag = null;
+
+  state.regionEngine = null;
+  state.regionConfidence = null;
+  state.regionText = null;
+
+  // Сохранённое выделение показывается сразу: видно, что в сцене уже есть.
+  const saved = scene.ocrRegions && scene.ocrRegions.length
+    ? scene.ocrRegions[scene.ocrRegions.length - 1]
+    : null;
+  if (scene.roi) {
+    state.roi = scene.roi;
+    drawRoi(scene.roi);
+  } else {
+    state.roi = null;
+    box.hidden = true;
+  }
+  if (saved) {
+    state.regionEngine = saved.engine;
+    state.regionConfidence = saved.confidence;
+    state.regionText = saved.text;
+    el("roi-text").value = saved.text;
+    el("roi-meta").textContent = regionMeta(saved.engine, saved.confidence, saved.created);
+    el("roi-save").disabled = false;
+    el("roi-rollback").disabled = false;
+  } else {
+    el("roi-text").value = "";
+    el("roi-meta").textContent = "";
+    el("roi-save").disabled = true;
+    el("roi-rollback").disabled = true;
+  }
+
+  const refresh = () => {
+    button.disabled = !state.roi;
+    // Кадр мог ещё не загрузиться: без его размеров рамку не нарисовать.
+    if (state.roi) drawRoi(state.roi);
+  };
+  if (img.complete && img.naturalWidth) refresh();
+  else img.addEventListener("load", refresh);
+
+  wrap.addEventListener("pointerdown", (event) => {
+    if (!img.naturalWidth) return;
+    event.preventDefault();
+    drag = pointInFrame(event, img);
+    wrap.setPointerCapture(event.pointerId);
+  });
+
+  wrap.addEventListener("pointermove", (event) => {
+    if (!drag) return;
+    state.roi = normalizeRoi(drag, pointInFrame(event, img));
+    drawRoi(state.roi);
+    refresh();
+  });
+
+  const finish = (event) => {
+    if (!drag) return;
+    drag = null;
+    try {
+      wrap.releasePointerCapture(event.pointerId);
+    } catch (error) {
+      /* указатель уже отпущен */
+    }
+    // Слишком мелкое выделение — это случайный клик, а не фрагмент.
+    if (!state.roi || state.roi.width < 4 || state.roi.height < 4) {
+      state.roi = null;
+      box.hidden = true;
+      refresh();
+    }
+  };
+  wrap.addEventListener("pointerup", finish);
+  wrap.addEventListener("pointercancel", finish);
+
+  button.addEventListener("click", recognizeRegion);
+  el("roi-save").addEventListener("click", saveRegion);
+  el("roi-rollback").addEventListener("click", rollbackRegion);
+}
+
+// Точка события в пикселях файла кадра.
+function pointInFrame(event, img) {
+  const rect = img.getBoundingClientRect();
+  return {
+    x: (event.clientX - rect.left) * (img.naturalWidth / rect.width),
+    y: (event.clientY - rect.top) * (img.naturalHeight / rect.height),
+  };
+}
+
+// Прямоугольник выделения из двух точек.
+function normalizeRoi(from, to) {
+  return {
+    x: Math.max(0, Math.min(from.x, to.x)),
+    y: Math.max(0, Math.min(from.y, to.y)),
+    width: Math.abs(to.x - from.x),
+    height: Math.abs(to.y - from.y),
+  };
+}
+
+// Показать выделение поверх кадра: пиксели кадра → экранные координаты.
+function drawRoi(roi) {
+  const img = el("frame-img");
+  const box = el("roi-box");
+  if (!roi || !img.naturalWidth) {
+    box.hidden = true;
+    return;
+  }
+  const rect = img.getBoundingClientRect();
+  box.hidden = false;
+  box.style.left = `${(roi.x * rect.width) / img.naturalWidth}px`;
+  box.style.top = `${(roi.y * rect.height) / img.naturalHeight}px`;
+  box.style.width = `${(roi.width * rect.width) / img.naturalWidth}px`;
+  box.style.height = `${(roi.height * rect.height) / img.naturalHeight}px`;
+}
+
+// Подпись под распознанным фрагментом.
+function regionMeta(engine, confidence, created) {
+  const value = confidence === null || confidence === undefined ? "нет (модель)" : confidence.toFixed(2);
+  return `движок: ${engine} · уверенность: ${value}${created ? ` · ${created}` : ""}`;
+}
+
+async function recognizeRegion() {
+  const scene = state.activeScene;
+  if (!scene || !state.roi) return;
+  const error = el("roi-error");
+  const button = el("roi-recognize");
+  error.textContent = "";
+  button.disabled = true;
+  button.textContent = "Распознаём…";
+  try {
+    const result = await invoke("recognize_region", {
+      out: state.out,
+      sceneId: scene.sceneId,
+      roi: state.roi,
+    });
+    state.regionEngine = result.engine;
+    state.regionConfidence = result.confidence;
+    state.regionText = result.text;
+    el("roi-text").value = result.text;
+    el("roi-meta").textContent = regionMeta(result.engine, result.confidence, result.created);
+    el("roi-save").disabled = false;
+    el("roi-rollback").disabled = false;
+    setStatus(`фрагмент сцены ${scene.sceneId} распознан`, "ok");
+  } catch (err) {
+    error.textContent = String(err);
+  } finally {
+    button.disabled = !state.roi;
+    button.textContent = "Распознать фрагмент";
+  }
+}
+
+async function saveRegion() {
+  const scene = state.activeScene;
+  if (!scene || !state.roi) return;
+  const error = el("roi-error");
+  error.textContent = "";
+  const text = el("roi-text").value;
+  // Правленый вручную текст — движок «manual»: так в записи видно, что
+  // строку поправил человек, а не машина.
+  const edited = state.regionText !== null && state.regionText !== text;
+  const engine = edited ? "manual" : state.regionEngine || "manual";
+  const confidence = edited ? null : state.regionConfidence;
+  try {
+    const result = await invoke("apply_region", {
+      out: state.out,
+      sceneId: scene.sceneId,
+      roi: state.roi,
+      text,
+      engine,
+      confidence,
+    });
+    setStatus(
+      `фрагмент сцены ${result.scene.sceneId} сохранён; пересобрано ${result.scenes} сцен, ` +
+        `${result.utterances} реплик`,
+      "ok"
+    );
+    await loadScenes();
+    await selectScene(result.scene.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
+}
+
+async function rollbackRegion() {
+  const scene = state.activeScene;
+  if (!scene) return;
+  const error = el("roi-error");
+  error.textContent = "";
+  try {
+    const result = await invoke("rollback_region", {
+      out: state.out,
+      sceneId: scene.sceneId,
+    });
+    setStatus(
+      `ручной результат сцены ${result.scene.sceneId} убран; пересобрано ${result.scenes} сцен`,
+      "ok"
+    );
+    await loadScenes();
+    await selectScene(result.scene.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
 }
 
 async function saveEdit(event) {

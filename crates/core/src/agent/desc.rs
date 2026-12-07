@@ -12,8 +12,8 @@
 //!
 //! Фокус описания — кадр своей сцены. Если у сцены задан выделенный
 //! фрагмент (REQ-00015, задача 640), описание строится по кропу этого
-//! фрагмента; сейчас выделенного фрагмента ещё нет, поэтому в модель уходит
-//! кадр целиком.
+//! фрагмента: одно выделение — общий фокус для текста и для описания.
+//! Без выделения в модель уходит кадр целиком.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ use crate::join::JoinParams;
 use crate::progress::{emit, Progress, ProgressSink};
 use crate::Stage;
 
-use super::client::{ChatClient, ImagePayload, ResolvedModel, encode_frame_jpeg};
+use super::client::{ChatClient, ImagePayload, ResolvedModel, encode_frame_jpeg, encode_image_jpeg};
 use super::config::{AgentConfig, AgentParams};
 use super::context::ProjectContext;
 use super::prompt::{ScenePrompt, parse_description, system_prompt_with_context, user_message};
@@ -198,12 +198,14 @@ fn describe_all(
         let scene_prompt = ScenePrompt {
             scene_id: scene.scene_id,
             time_range: format!("{} — {}", scene.t_start, scene.t_end),
-            ocr_text: scene.ocr_text.clone(),
+            // Эффективный текст: с ручным результатом перекрытые машинные
+            // блоки уже заменены (REQ-00015).
+            ocr_text: crate::region::effective_text(scene),
             utterances: utterances_window(&transcript, scene, prepared.window_s),
         };
         let user = user_message(&prepared.user_template, &scene_prompt);
 
-        match describe_scene(prepared, &frame_path, &user) {
+        match describe_scene(prepared, &frame_path, &user, scene.roi) {
             Ok((description, bytes)) => {
                 scene.visual_desc = description;
                 stats.described += 1;
@@ -242,18 +244,27 @@ fn describe_all(
 }
 
 /// Описать одну сцену: кадр → модель → описание.
+///
+/// Фокус — выделенный фрагмент кадра, если он задан (REQ-00015): в модель
+/// уходит кроп области, а не весь кадр.
 fn describe_scene(
     prepared: &Prepared,
     frame_path: &Path,
     user: &str,
+    roi: Option<asisay_video_format::Roi>,
 ) -> Result<(String, usize), String> {
     if !frame_path.exists() {
         return Err(format!("кадр не найден: {}", frame_path.display()));
     }
-    // Фокус описания — кадр своей сцены. Задача 640 (REQ-00015) добавит
-    // выделенный фрагмент: тогда в модель уходит кроп этой области.
-    let image: ImagePayload = encode_frame_jpeg(frame_path, prepared.max_width, prepared.quality)
-        .map_err(|e| e.to_string())?;
+    let image: ImagePayload = match roi {
+        Some(roi) => {
+            let crop = crate::region::crop(frame_path, &roi).map_err(|e| e.to_string())?;
+            encode_image_jpeg(&crop, prepared.max_width, prepared.quality)
+                .map_err(|e| e.to_string())?
+        }
+        None => encode_frame_jpeg(frame_path, prepared.max_width, prepared.quality)
+            .map_err(|e| e.to_string())?,
+    };
     let bytes = image.bytes;
 
     let outcome = prepared

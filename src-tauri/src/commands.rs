@@ -80,6 +80,74 @@ pub struct SceneView {
     pub visual_desc: String,
     /// Привязанные реплики.
     pub utterances: Vec<UtteranceView>,
+    /// Выделенный фрагмент кадра, если он задан (REQ-00015).
+    pub roi: Option<RoiView>,
+    /// Ручные результаты распознавания фрагмента (REQ-00015).
+    pub ocr_regions: Vec<RegionView>,
+}
+
+/// Выделение на кадре сцены — пиксели файла кадра.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoiView {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<RoiView> for asisay_video_format::Roi {
+    fn from(view: RoiView) -> Self {
+        Self {
+            x: view.x,
+            y: view.y,
+            width: view.width,
+            height: view.height,
+        }
+    }
+}
+
+impl From<asisay_video_format::Roi> for RoiView {
+    fn from(roi: asisay_video_format::Roi) -> Self {
+        Self {
+            x: roi.x,
+            y: roi.y,
+            width: roi.width,
+            height: roi.height,
+        }
+    }
+}
+
+/// Ручной результат распознавания фрагмента для интерфейса.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionView {
+    /// Выделение, к которому относится результат.
+    pub roi: RoiView,
+    /// Распознанный текст.
+    pub text: String,
+    /// Чем получен текст: локальный OCR или модель.
+    pub engine: String,
+    /// Уверенность движка; у модельного результата — пусто.
+    pub confidence: Option<f32>,
+    /// Дата получения результата.
+    pub created: String,
+}
+
+/// Результат распознавания фрагмента для интерфейса.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionResultView {
+    /// Выделение, к которому относится результат.
+    pub roi: RoiView,
+    /// Распознанный текст.
+    pub text: String,
+    /// Чем получен текст: локальный OCR или модель.
+    pub engine: String,
+    /// Уверенность движка; у модельного результата — пусто.
+    pub confidence: Option<f32>,
+    /// Дата получения результата.
+    pub created: String,
 }
 
 /// Реплика для интерфейса.
@@ -317,6 +385,74 @@ pub fn update_scene(
     })
 }
 
+/// Распознать текст в выделенном фрагменте кадра (REQ-00015).
+///
+/// Выделение — в пикселях файла кадра сцены. Результат **не сохраняется**:
+/// пользователь видит текст и решает, записывать ли его — сохранение это
+/// отдельная команда. Модель получает кроп выделения, а не кадр целиком.
+#[tauri::command]
+pub fn recognize_region(
+    out: String,
+    scene_id: u32,
+    roi: RoiView,
+) -> Result<RegionResultView, String> {
+    let out = PathBuf::from(out);
+    let agent = asisay_video_core::agent::AgentParams::default();
+    let outcome = asisay_video_core::region::recognize_scene(&out, scene_id, &roi.into(), &agent)
+        .map_err(|e| e.to_string())?;
+    Ok(region_view(&outcome))
+}
+
+/// Сохранить результат распознавания в сцену (REQ-00015).
+///
+/// Текст можно поправить вручную перед сохранением — тогда движок
+/// записывается как `manual`. После сохранения пересобираются индекс и
+/// представление: видео заново не декодируется.
+#[tauri::command]
+pub fn apply_region(
+    out: String,
+    scene_id: u32,
+    roi: RoiView,
+    text: String,
+    engine: String,
+    confidence: Option<f32>,
+) -> Result<EditResult, String> {
+    let out = PathBuf::from(out);
+    if text.trim().is_empty() {
+        return Err("текст фрагмента пуст".to_string());
+    }
+    let outcome = asisay_video_core::region::RegionOutcome {
+        roi: roi.into(),
+        text,
+        engine,
+        confidence,
+        created: asisay_video_core::region::now_iso(),
+    };
+    let applied = asisay_video_core::region::apply(&out, scene_id, &outcome, &RunParams::default())
+        .map_err(|e| e.to_string())?;
+    Ok(EditResult {
+        scene: scene_view(&applied.scene),
+        scenes: applied.scenes,
+        utterances: applied.utterances,
+        representation_tokens: applied.representation_tokens,
+    })
+}
+
+/// Откатить ручной результат: сцена возвращает машинный текст (REQ-00015).
+#[tauri::command]
+pub fn rollback_region(out: String, scene_id: u32) -> Result<EditResult, String> {
+    let out = PathBuf::from(out);
+    let applied =
+        asisay_video_core::region::rollback(&out, scene_id, &RunParams::default())
+            .map_err(|e| e.to_string())?;
+    Ok(EditResult {
+        scene: scene_view(&applied.scene),
+        scenes: applied.scenes,
+        utterances: applied.utterances,
+        representation_tokens: applied.representation_tokens,
+    })
+}
+
 /// Выбрать видеозапись в системном диалоге.
 ///
 /// Диалог вызывается из Rust: JS-обвязки плагина в проекте нет — фронтенд
@@ -419,6 +555,29 @@ fn scene_view(scene: &asisay_video_format::Scene) -> SceneView {
                 t_end: utterance.t_end.clone(),
             })
             .collect(),
+        roi: scene.roi.map(RoiView::from),
+        ocr_regions: scene
+            .ocr_regions
+            .iter()
+            .map(|region| RegionView {
+                roi: RoiView::from(region.roi),
+                text: region.text.clone(),
+                engine: region.engine.clone(),
+                confidence: region.confidence,
+                created: region.created.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Результат ядра → результат интерфейса.
+fn region_view(outcome: &asisay_video_core::region::RegionOutcome) -> RegionResultView {
+    RegionResultView {
+        roi: RoiView::from(outcome.roi),
+        text: outcome.text.clone(),
+        engine: outcome.engine.clone(),
+        confidence: outcome.confidence,
+        created: outcome.created.clone(),
     }
 }
 

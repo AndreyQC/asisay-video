@@ -11,6 +11,7 @@ use std::process::ExitCode;
 
 use asisay_video_core::progress::{Progress, ProgressSink};
 use asisay_video_core::{Stage, PIPELINE_VERSION};
+use asisay_video_format::Roi;
 
 mod progress;
 
@@ -30,6 +31,10 @@ asisay-video — компактное, поисковое представлен
     edit <SCENE>          Править сцену: границы по времени и кадр.
                            Опции: --out <DIR>, --start <ТАЙМКОД>,
                            --end <ТАЙМКОД>, --frame <ПУТЬ>.
+    region-ocr            Распознать текст в выделенном фрагменте кадра:
+                           локальный OCR кропа, при сомнении — модель.
+                           Опции: --out <DIR>, --scene <N>, --roi <x,y,w,h>,
+                           --config <ПУТЬ>, --rollback, --dry-run.
     desc                  Построить описания сцен по готовому каталогу
                            результата: видео заново не декодируется.
                            Опции: --out <DIR>, --config <ПУТЬ>,
@@ -68,6 +73,16 @@ asisay-video — компактное, поисковое представлен
     --config <ПУТЬ>        Конфигурация моделей агента.
     --context <ПУТЬ>       Файл контекста проекта.
 
+ОПЦИИ region-ocr:
+    --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
+    --scene <N>            Номер сцены.
+    --roi <x,y,w,h>        Выделение на кадре сцены, пиксели файла кадра.
+    --config <ПУТЬ>        Конфигурация моделей агента (порог сомнения —
+                           agent.region.min_confidence).
+    --dry-run              Только распознать, не записывая результат в сцену.
+    --rollback             Убрать ручной результат: сцена возвращает
+                           машинный текст.
+
 ОПЦИИ regress:
     --out <DIR>            Каталог результата прогона для сравнения.
     --against <DIR>        Каталог эталонного снапшота.
@@ -86,6 +101,8 @@ asisay-video — компактное, поисковое представлен
     asisay-video run meeting.mp4 --out ./out --stages scene
     asisay-video search \"XLSX\" --out ./out
     asisay-video edit 12 --out ./out --start 00:12:00.000 --end 00:12:30.000
+    asisay-video region-ocr --scene 12 --roi 240,80,520,140 --out ./out
+    asisay-video region-ocr --scene 12 --rollback --out ./out
     asisay-video desc --out ./out --config ./asisay-video.yaml
 ";
 
@@ -139,6 +156,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "run" => cmd_run(&args[1..]).map_err(CliError::from),
         "search" => cmd_search(&args[1..]).map_err(CliError::from),
         "edit" => cmd_edit(&args[1..]).map_err(CliError::from),
+        "region-ocr" => cmd_region_ocr(&args[1..]).map_err(CliError::from),
         "desc" => cmd_desc(&args[1..]).map_err(CliError::from),
         "regress" => cmd_regress(&args[1..]),
         "rebuild" => cmd_rebuild(&args[1..]).map_err(CliError::from),
@@ -481,6 +499,142 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `region-ocr --scene <N> --roi <x,y,w,h> [--out DIR] [--config PATH]`
+///
+/// Ручное распознавание текста в выделенном фрагменте кадра (REQ-00015).
+/// Выделение задаётся координатами пикселей кадра сцены (`frames/sNNN.png`).
+///
+/// Сначала работает локальный OCR кропа; если уверенности не хватает (порог
+/// — `agent.region.min_confidence`), зовётся корпоративная модель, которой
+/// уходит кроп, а не кадр целиком. Результат записывается в сцену, а
+/// представление и индекс пересобираются — видео заново не декодируется.
+///
+/// `--rollback` убирает ручной результат: сцена возвращает машинный текст.
+fn cmd_region_ocr(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut agent = asisay_video_core::agent::AgentParams::default();
+    let mut scene: Option<u32> = None;
+    let mut roi: Option<Roi> = None;
+    let mut rollback = false;
+    let mut dry_run = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--config" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--config требует значения".to_string())?;
+                agent.config_path = Some(PathBuf::from(value));
+            }
+            "--scene" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--scene требует значения".to_string())?;
+                scene = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--scene: не число: {value}"))?,
+                );
+            }
+            "--roi" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--roi требует значения".to_string())?;
+                roi = Some(parse_roi(value)?);
+            }
+            "--rollback" => rollback = true,
+            "--dry-run" => dry_run = true,
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let scene = scene.ok_or_else(|| "region-ocr требует --scene".to_string())?;
+    let params = asisay_video_core::pipeline::RunParams::default();
+
+    if rollback {
+        let outcome = asisay_video_core::region::rollback(&out, scene, &params)
+            .map_err(|e| e.to_string())?;
+        println!(
+            "сцена {}: ручной результат убран, текст сцены — машинный",
+            outcome.scene.scene_id
+        );
+        println!(
+            "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+            outcome.scenes, outcome.utterances, outcome.representation_tokens
+        );
+        return Ok(());
+    }
+
+    let roi = roi.ok_or_else(|| {
+        "region-ocr требует --roi x,y,w,h (или --rollback для отката)".to_string()
+    })?;
+
+    let outcome = asisay_video_core::region::recognize_scene(&out, scene, &roi, &agent)
+        .map_err(|e| e.to_string())?;
+
+    println!("сцена {}: движок {}", scene, outcome.engine);
+    match outcome.confidence {
+        Some(confidence) => println!("уверенность: {confidence:.2}"),
+        None => println!("уверенность: нет (результат модели)"),
+    }
+    println!("текст:\n{}", outcome.text);
+
+    if dry_run {
+        println!("--dry-run: результат не сохранён");
+        return Ok(());
+    }
+
+    let applied =
+        asisay_video_core::region::apply(&out, scene, &outcome, &params).map_err(|e| e.to_string())?;
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        applied.scenes, applied.utterances, applied.representation_tokens
+    );
+    println!("результат: {}", out.display());
+    Ok(())
+}
+
+/// Разобрать выделение: `x,y,w,h` — координаты пикселей кадра сцены.
+fn parse_roi(value: &str) -> Result<Roi, String> {
+    let parts: Vec<&str> = value.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!("--roi: ожидается x,y,w,h, получено: {value}"));
+    }
+    let mut numbers = [0.0f32; 4];
+    for (index, part) in parts.iter().enumerate() {
+        numbers[index] = part
+            .parse::<f32>()
+            .map_err(|_| format!("--roi: не число: {part}"))?;
+    }
+    let [x, y, width, height] = numbers;
+    if width <= 0.0 || height <= 0.0 {
+        return Err("--roi: ширина и высота должны быть больше 0".to_string());
+    }
+    Ok(Roi {
+        x,
+        y,
+        width,
+        height,
+    })
+}
+
 /// `regress --out DIR --against DIR [--update]`
 ///
 /// Сравнить результат прогона с эталонным снапшотом. Расхождения
@@ -759,5 +913,35 @@ fn cmd_search(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         Err(err) => Err(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roi_is_parsed_from_four_numbers() {
+        let roi = parse_roi("240,80,520,140").expect("выделение разобрано");
+        assert_eq!(roi.x, 240.0);
+        assert_eq!(roi.y, 80.0);
+        assert_eq!(roi.width, 520.0);
+        assert_eq!(roi.height, 140.0);
+    }
+
+    #[test]
+    fn roi_accepts_fractional_coordinates() {
+        let roi = parse_roi(" 10.5 , 20.25 , 100 , 50 ").expect("выделение разобрано");
+        assert_eq!(roi.x, 10.5);
+        assert_eq!(roi.y, 20.25);
+    }
+
+    #[test]
+    fn malformed_roi_is_rejected() {
+        assert!(parse_roi("240,80,520").is_err(), "не хватает числа");
+        assert!(parse_roi("240,80,520,140,7").is_err(), "лишнее число");
+        assert!(parse_roi("a,b,c,d").is_err(), "не числа");
+        assert!(parse_roi("240,80,0,140").is_err(), "нулевая ширина");
+        assert!(parse_roi("240,80,520,-5").is_err(), "отрицательная высота");
     }
 }

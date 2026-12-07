@@ -31,7 +31,9 @@ pub mod prompt;
 use std::fmt;
 
 pub use client::{ChatClient, ChatOutcome, ImagePayload, ResolvedModel};
-pub use config::{AgentConfig, AgentParams, Capabilities, DataScope, ModelConfig};
+pub use config::{
+    AgentConfig, AgentParams, Capabilities, DataScope, ModelConfig, RegionSettings,
+};
 pub use context::ProjectContext;
 pub use desc::{DescStats, run_desc};
 
