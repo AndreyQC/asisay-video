@@ -698,4 +698,52 @@ mod tests {
         assert_eq!(view.utterances.len(), 1);
         assert_eq!(view.utterances[0].speaker, "S1");
     }
+
+    #[test]
+    fn selection_from_the_ui_reaches_the_core_unchanged() {
+        // Фронтенд шлёт выделение в пикселях файла кадра: тот же словарь,
+        // что у Roi в формате артефакта. Расхождение в именах полей тихо
+        // ломало бы выделение — поэтому оно проверяется тестом.
+        let json = r#"{"x":350.0,"y":1400.0,"width":4600.0,"height":700.0}"#;
+        let roi: RoiView = serde_json::from_str(json).expect("выделение разобрано");
+        assert_eq!(roi.x, 350.0);
+        assert_eq!(roi.y, 1400.0);
+        assert_eq!(roi.width, 4600.0);
+        assert_eq!(roi.height, 700.0);
+
+        let core: asisay_video_format::Roi = roi.into();
+        assert_eq!(core.x, 350.0);
+        assert_eq!(core.height, 700.0);
+    }
+
+    #[test]
+    fn result_sent_to_the_ui_can_be_sent_back() {
+        // Результат распознавания уходит в UI и возвращается при сохранении:
+        // словарь выделения по дороге не должен меняться.
+        let outcome = asisay_video_core::region::RegionOutcome {
+            roi: asisay_video_format::Roi {
+                x: 350.0,
+                y: 1400.0,
+                width: 4600.0,
+                height: 700.0,
+            },
+            text: "Ручной текст".into(),
+            engine: "paddleocr_rs_onnx".into(),
+            confidence: Some(0.97),
+            created: "2026-12-07T06:16:29Z".into(),
+        };
+        let view = region_view(&outcome);
+        let json = serde_json::to_string(&view).expect("результат сериализован");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("результат разобран");
+        assert_eq!(parsed["roi"]["x"], 350.0);
+        assert_eq!(parsed["roi"]["width"], 4600.0);
+        assert_eq!(parsed["text"], "Ручной текст");
+        assert_eq!(parsed["engine"], "paddleocr_rs_onnx");
+
+        // Обратный путь: UI присылает выделение тем же словарём.
+        let back: RoiView =
+            serde_json::from_str(&parsed["roi"].to_string()).expect("выделение разобрано");
+        assert_eq!(back.width, 4600.0);
+        assert_eq!(back.height, 700.0);
+    }
 }
