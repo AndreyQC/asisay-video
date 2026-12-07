@@ -142,14 +142,18 @@ pub fn run_with_progress(
                 // OCR — локально, на моделях из конфигурации.
                 let models = crate::frame::ocr::ensure_models(&crate::frame::ocr::models_dir())?;
                 let engine = models.engine()?;
-                let mut texts = recognize_all(
+                let mut results = recognize_all(
                     &engine,
                     &out.join("frames"),
                     scenes.len(),
                     sink,
                 )?;
-                for (scene, text) in scenes.iter_mut().zip(texts.drain(..)) {
-                    scene.ocr_text = text;
+                for (scene, blocks) in scenes.iter_mut().zip(results.drain(..)) {
+                    scene.ocr_text = crate::frame::ocr::blocks_to_text(&blocks);
+                    // Блоки с геометрией сохраняются: по ним выделенный
+                    // фрагмент сопоставляется с уже распознанным текстом
+                    // (REQ-00015).
+                    scene.ocr_blocks = blocks;
                 }
                 write_scenes(out, &scenes)?;
             }
@@ -278,16 +282,21 @@ fn report(sink: Option<&ProgressSink>, progress: Progress) {
 /// Кадры независимы, а движок внутри распознаёт блоки сам (пул сессий
 /// ONNX Runtime), поэтому параллелизм по кадрам и по блокам не смешивается:
 /// каждый кадр обрабатывается целиком в своём потоке.
+///
+/// Возвращаются блоки с геометрией, а не готовый текст: текст склеивается
+/// из них на месте, а геометрия нужна для сопоставления с выделенным
+/// фрагментом (REQ-00015).
 fn recognize_all(
     engine: &paddleocr_rs_onnx::OcrEngine,
     frames_dir: &Path,
     count: usize,
     sink: Option<&ProgressSink>,
-) -> Result<Vec<String>, PipelineError> {
+) -> Result<Vec<Vec<crate::frame::ocr::TextBlock>>, PipelineError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    let results: Mutex<Vec<Option<String>>> = Mutex::new((0..count).map(|_| None).collect());
+    let results: Mutex<Vec<Option<Vec<crate::frame::ocr::TextBlock>>>> =
+        Mutex::new((0..count).map(|_| None).collect());
     let errors: Mutex<Vec<PipelineError>> = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
     let threads = crate::frame::extract::thread_count(count);
@@ -305,8 +314,7 @@ fn recognize_all(
                     let path = frames_dir.join(format!("s{:03}.png", position + 1));
                     match crate::frame::ocr::recognize(engine, &path) {
                         Ok(blocks) => {
-                            let text = crate::frame::ocr::blocks_to_text(&blocks);
-                            results.lock().expect("счётчик результатов")[position] = Some(text);
+                            results.lock().expect("счётчик результатов")[position] = Some(blocks);
                             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                             report(
                                 sink,
@@ -334,7 +342,7 @@ fn recognize_all(
         .into_inner()
         .expect("счётчик результатов")
         .into_iter()
-        .map(|text| text.unwrap_or_default())
+        .map(|blocks| blocks.unwrap_or_default())
         .collect())
 }
 
@@ -678,6 +686,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: "abc".into(),
+            ..Default::default()
         }];
         write_scenes(&dir, &scenes).expect("сцены записаны");
         let back = read_scenes(&dir).expect("сцены прочитаны");

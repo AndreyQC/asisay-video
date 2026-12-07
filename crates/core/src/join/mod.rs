@@ -390,7 +390,10 @@ fn common_lines(scenes: &[Scene], params: &JoinParams) -> Vec<String> {
 
     for scene in scenes {
         let mut seen_in_scene: HashSet<String> = HashSet::new();
-        for line in scene.ocr_text.lines() {
+        // Эффективный текст: перекрытые выделением блоки заменены ручным
+        // текстом (REQ-00015). Геометрия выделения в представление не
+        // попадает — только сам текст.
+        for line in crate::region::effective_text(scene).lines() {
             let key = normalize_line(line);
             if key.chars().count() < params.common_line_min_len {
                 continue;
@@ -422,7 +425,8 @@ fn split_scenes(scenes: &[Scene], common: &[String]) -> Vec<SceneText> {
 
     for scene in scenes {
         let mut part = SceneText::default();
-        for line in scene.ocr_text.lines() {
+        // Эффективный текст сцены — как и в общем разделе (REQ-00015).
+        for line in crate::region::effective_text(scene).lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
@@ -546,6 +550,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: String::new(),
+            ..Default::default()
         }
     }
 

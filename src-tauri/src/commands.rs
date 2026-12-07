@@ -80,6 +80,74 @@ pub struct SceneView {
     pub visual_desc: String,
     /// Привязанные реплики.
     pub utterances: Vec<UtteranceView>,
+    /// Выделенный фрагмент кадра, если он задан (REQ-00015).
+    pub roi: Option<RoiView>,
+    /// Ручные результаты распознавания фрагмента (REQ-00015).
+    pub ocr_regions: Vec<RegionView>,
+}
+
+/// Выделение на кадре сцены — пиксели файла кадра.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoiView {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl From<RoiView> for asisay_video_format::Roi {
+    fn from(view: RoiView) -> Self {
+        Self {
+            x: view.x,
+            y: view.y,
+            width: view.width,
+            height: view.height,
+        }
+    }
+}
+
+impl From<asisay_video_format::Roi> for RoiView {
+    fn from(roi: asisay_video_format::Roi) -> Self {
+        Self {
+            x: roi.x,
+            y: roi.y,
+            width: roi.width,
+            height: roi.height,
+        }
+    }
+}
+
+/// Ручной результат распознавания фрагмента для интерфейса.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionView {
+    /// Выделение, к которому относится результат.
+    pub roi: RoiView,
+    /// Распознанный текст.
+    pub text: String,
+    /// Чем получен текст: локальный OCR или модель.
+    pub engine: String,
+    /// Уверенность движка; у модельного результата — пусто.
+    pub confidence: Option<f32>,
+    /// Дата получения результата.
+    pub created: String,
+}
+
+/// Результат распознавания фрагмента для интерфейса.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegionResultView {
+    /// Выделение, к которому относится результат.
+    pub roi: RoiView,
+    /// Распознанный текст.
+    pub text: String,
+    /// Чем получен текст: локальный OCR или модель.
+    pub engine: String,
+    /// Уверенность движка; у модельного результата — пусто.
+    pub confidence: Option<f32>,
+    /// Дата получения результата.
+    pub created: String,
 }
 
 /// Реплика для интерфейса.
@@ -317,6 +385,74 @@ pub fn update_scene(
     })
 }
 
+/// Распознать текст в выделенном фрагменте кадра (REQ-00015).
+///
+/// Выделение — в пикселях файла кадра сцены. Результат **не сохраняется**:
+/// пользователь видит текст и решает, записывать ли его — сохранение это
+/// отдельная команда. Модель получает кроп выделения, а не кадр целиком.
+#[tauri::command]
+pub fn recognize_region(
+    out: String,
+    scene_id: u32,
+    roi: RoiView,
+) -> Result<RegionResultView, String> {
+    let out = PathBuf::from(out);
+    let agent = asisay_video_core::agent::AgentParams::default();
+    let outcome = asisay_video_core::region::recognize_scene(&out, scene_id, &roi.into(), &agent)
+        .map_err(|e| e.to_string())?;
+    Ok(region_view(&outcome))
+}
+
+/// Сохранить результат распознавания в сцену (REQ-00015).
+///
+/// Текст можно поправить вручную перед сохранением — тогда движок
+/// записывается как `manual`. После сохранения пересобираются индекс и
+/// представление: видео заново не декодируется.
+#[tauri::command]
+pub fn apply_region(
+    out: String,
+    scene_id: u32,
+    roi: RoiView,
+    text: String,
+    engine: String,
+    confidence: Option<f32>,
+) -> Result<EditResult, String> {
+    let out = PathBuf::from(out);
+    if text.trim().is_empty() {
+        return Err("текст фрагмента пуст".to_string());
+    }
+    let outcome = asisay_video_core::region::RegionOutcome {
+        roi: roi.into(),
+        text,
+        engine,
+        confidence,
+        created: asisay_video_core::region::now_iso(),
+    };
+    let applied = asisay_video_core::region::apply(&out, scene_id, &outcome, &RunParams::default())
+        .map_err(|e| e.to_string())?;
+    Ok(EditResult {
+        scene: scene_view(&applied.scene),
+        scenes: applied.scenes,
+        utterances: applied.utterances,
+        representation_tokens: applied.representation_tokens,
+    })
+}
+
+/// Откатить ручной результат: сцена возвращает машинный текст (REQ-00015).
+#[tauri::command]
+pub fn rollback_region(out: String, scene_id: u32) -> Result<EditResult, String> {
+    let out = PathBuf::from(out);
+    let applied =
+        asisay_video_core::region::rollback(&out, scene_id, &RunParams::default())
+            .map_err(|e| e.to_string())?;
+    Ok(EditResult {
+        scene: scene_view(&applied.scene),
+        scenes: applied.scenes,
+        utterances: applied.utterances,
+        representation_tokens: applied.representation_tokens,
+    })
+}
+
 /// Выбрать видеозапись в системном диалоге.
 ///
 /// Диалог вызывается из Rust: JS-обвязки плагина в проекте нет — фронтенд
@@ -419,6 +555,29 @@ fn scene_view(scene: &asisay_video_format::Scene) -> SceneView {
                 t_end: utterance.t_end.clone(),
             })
             .collect(),
+        roi: scene.roi.map(RoiView::from),
+        ocr_regions: scene
+            .ocr_regions
+            .iter()
+            .map(|region| RegionView {
+                roi: RoiView::from(region.roi),
+                text: region.text.clone(),
+                engine: region.engine.clone(),
+                confidence: region.confidence,
+                created: region.created.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// Результат ядра → результат интерфейса.
+fn region_view(outcome: &asisay_video_core::region::RegionOutcome) -> RegionResultView {
+    RegionResultView {
+        roi: RoiView::from(outcome.roi),
+        text: outcome.text.clone(),
+        engine: outcome.engine.clone(),
+        confidence: outcome.confidence,
+        created: outcome.created.clone(),
     }
 }
 
@@ -532,10 +691,59 @@ mod tests {
             }],
             motion: "static".into(),
             hash: "0".into(),
+            ..Default::default()
         };
         let view = scene_view(&scene);
         assert_eq!(view.scene_id, 7);
         assert_eq!(view.utterances.len(), 1);
         assert_eq!(view.utterances[0].speaker, "S1");
+    }
+
+    #[test]
+    fn selection_from_the_ui_reaches_the_core_unchanged() {
+        // Фронтенд шлёт выделение в пикселях файла кадра: тот же словарь,
+        // что у Roi в формате артефакта. Расхождение в именах полей тихо
+        // ломало бы выделение — поэтому оно проверяется тестом.
+        let json = r#"{"x":350.0,"y":1400.0,"width":4600.0,"height":700.0}"#;
+        let roi: RoiView = serde_json::from_str(json).expect("выделение разобрано");
+        assert_eq!(roi.x, 350.0);
+        assert_eq!(roi.y, 1400.0);
+        assert_eq!(roi.width, 4600.0);
+        assert_eq!(roi.height, 700.0);
+
+        let core: asisay_video_format::Roi = roi.into();
+        assert_eq!(core.x, 350.0);
+        assert_eq!(core.height, 700.0);
+    }
+
+    #[test]
+    fn result_sent_to_the_ui_can_be_sent_back() {
+        // Результат распознавания уходит в UI и возвращается при сохранении:
+        // словарь выделения по дороге не должен меняться.
+        let outcome = asisay_video_core::region::RegionOutcome {
+            roi: asisay_video_format::Roi {
+                x: 350.0,
+                y: 1400.0,
+                width: 4600.0,
+                height: 700.0,
+            },
+            text: "Ручной текст".into(),
+            engine: "paddleocr_rs_onnx".into(),
+            confidence: Some(0.97),
+            created: "2026-12-07T06:16:29Z".into(),
+        };
+        let view = region_view(&outcome);
+        let json = serde_json::to_string(&view).expect("результат сериализован");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("результат разобран");
+        assert_eq!(parsed["roi"]["x"], 350.0);
+        assert_eq!(parsed["roi"]["width"], 4600.0);
+        assert_eq!(parsed["text"], "Ручной текст");
+        assert_eq!(parsed["engine"], "paddleocr_rs_onnx");
+
+        // Обратный путь: UI присылает выделение тем же словарём.
+        let back: RoiView =
+            serde_json::from_str(&parsed["roi"].to_string()).expect("выделение разобрано");
+        assert_eq!(back.width, 4600.0);
+        assert_eq!(back.height, 700.0);
     }
 }

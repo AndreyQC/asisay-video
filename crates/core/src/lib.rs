@@ -15,6 +15,7 @@ pub mod index;
 pub mod join;
 pub mod pipeline;
 pub mod progress;
+pub mod region;
 pub mod regress;
 pub mod scene;
 pub mod spawn;

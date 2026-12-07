@@ -197,6 +197,7 @@ mod tests {
             utterances: Vec::new(),
             motion: "static".into(),
             hash: "0".into(),
+            ..Default::default()
         }
     }
 
