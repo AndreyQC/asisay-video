@@ -363,13 +363,25 @@ pub fn encode_frame_jpeg(
 ) -> Result<ImagePayload, AgentError> {
     let image = image::open(path)
         .map_err(|e| AgentError::Network(format!("чтение кадра {}: {e}", path.display())))?;
+    encode_image_jpeg(&image, max_width, quality)
+}
+
+/// Подготовить к отправке готовое изображение: JPEG ограниченной ширины.
+///
+/// Отдельная функция для выделенного фрагмента кадра (REQ-00015): там в
+/// модель уходит кроп, а не файл кадра.
+pub fn encode_image_jpeg(
+    image: &image::DynamicImage,
+    max_width: u32,
+    quality: u8,
+) -> Result<ImagePayload, AgentError> {
     let resized = if max_width > 0 && image.width() > max_width {
         // Пропорции сохраняются: высота считается от ширины.
         let ratio = max_width as f32 / image.width() as f32;
         let height = ((image.height() as f32 * ratio).round() as u32).max(1);
         image.resize(max_width, height, image::imageops::FilterType::Lanczos3)
     } else {
-        image
+        image.clone()
     };
 
     let mut buffer = Vec::new();

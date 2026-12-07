@@ -205,6 +205,7 @@ pub fn detect_with_tools(
                 .get(i)
                 .map(|f| frame_hash(f))
                 .unwrap_or_else(|| "0".to_string()),
+            ..Default::default()
         })
         .collect();
 

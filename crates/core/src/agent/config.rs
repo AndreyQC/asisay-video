@@ -137,12 +137,15 @@ impl DataScope {
 }
 
 /// Секция `agent` — контекст, промпты и параметры слоя описаний.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentSettings {
     #[serde(default)]
     pub context: ContextSettings,
     #[serde(default)]
     pub desc: DescSettings,
+    /// Настройки ручного распознавания фрагмента кадра (REQ-00015).
+    #[serde(default)]
+    pub region: RegionSettings,
     /// Разрешить отправку данных во внешний интернет. По умолчанию — нет:
     /// корпоративный периметр не внешний API (REQ-00011, REQ-00014).
     #[serde(default)]
@@ -154,7 +157,36 @@ impl Default for AgentSettings {
         Self {
             context: ContextSettings::default(),
             desc: DescSettings::default(),
+            region: RegionSettings::default(),
             allow_external: false,
+        }
+    }
+}
+
+/// Настройки распознавания текста в выделенном фрагменте (REQ-00015).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegionSettings {
+    /// Модель для усиления (id из `llm.models`). Не задана — `llm.default_model`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Порог сомнения: уверенность локального OCR ниже — зовётся модель.
+    #[serde(default)]
+    pub min_confidence: f32,
+    /// Ширина кропа перед отправкой в модель, пикселей (0 — не ужимать).
+    #[serde(default)]
+    pub crop_max_width: u32,
+    /// Качество JPEG кропа: 1…100.
+    #[serde(default)]
+    pub crop_jpeg_quality: u8,
+}
+
+impl Default for RegionSettings {
+    fn default() -> Self {
+        Self {
+            model: None,
+            min_confidence: 0.7,
+            crop_max_width: 1280,
+            crop_jpeg_quality: 80,
         }
     }
 }
@@ -286,6 +318,16 @@ impl AgentConfig {
                 "agent.desc.frame_jpeg_quality должен быть от 1 до 100".into(),
             ));
         }
+        if !(0.0..=1.0).contains(&self.agent.region.min_confidence) {
+            return Err(AgentError::Config(
+                "agent.region.min_confidence должен быть от 0 до 1".into(),
+            ));
+        }
+        if self.agent.region.crop_jpeg_quality == 0 || self.agent.region.crop_jpeg_quality > 100 {
+            return Err(AgentError::Config(
+                "agent.region.crop_jpeg_quality должен быть от 1 до 100".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -324,6 +366,51 @@ impl AgentConfig {
             )));
         }
         Ok((id, model))
+    }
+
+    /// Модель распознавания фрагмента: `agent.region.model`, иначе
+    /// `llm.default_model`.
+    ///
+    /// Как и у описаний, модели нужно понимание картинок: в неё уходит
+    /// кроп выделения (REQ-00015).
+    pub fn region_model(&self) -> Result<(&str, &ModelConfig), AgentError> {
+        let id: &str = match self
+            .agent
+            .region
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            Some(id) => id,
+            None => self.llm.default_model.trim(),
+        };
+        if id.is_empty() {
+            return Err(AgentError::Config(
+                "не задана модель распознавания фрагмента: agent.region.model \
+                 или llm.default_model"
+                    .into(),
+            ));
+        }
+        let model = self.model(id)?;
+        if !model.capabilities.vision {
+            return Err(AgentError::Config(format!(
+                "модель {id} не умеет понимать картинки: включите capabilities.vision"
+            )));
+        }
+        Ok((id, model))
+    }
+
+    /// Параметры распознавания фрагмента — из секции `agent.region`.
+    ///
+    /// Без конфигурации действуют значения по умолчанию: порог сомнения
+    /// 0,7, ширина кропа 1280 px, качество JPEG 80 (REQ-00015).
+    pub fn region_params(&self) -> crate::region::RegionParams {
+        crate::region::RegionParams {
+            min_confidence: self.agent.region.min_confidence,
+            crop_max_width: self.agent.region.crop_max_width,
+            crop_jpeg_quality: self.agent.region.crop_jpeg_quality,
+        }
     }
 }
 
