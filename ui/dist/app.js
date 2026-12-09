@@ -20,6 +20,8 @@ const state = {
   regionEngine: null,
   regionConfidence: null,
   regionText: null,
+  // Выделение активной сцены в координатах цветного кадра.
+  colorRoi: null,
 };
 
 // --- Хелперы ---------------------------------------------------------------
@@ -287,6 +289,32 @@ async function selectScene(id) {
       }</div>
     </div>
     <div class="block">
+      <h3>Цветной кадр</h3>
+      <p class="hint">
+        Кадр в натуральном разрешении, без бинаризации — по требованию,
+        не на каждом прогоне. Видео заново не декодируется.
+      </p>
+      <div class="row two">
+        <div class="field">
+          <label for="color-format">Формат</label>
+          <select id="color-format">
+            <option value="jpeg" selected>JPEG q90</option>
+            <option value="png">PNG</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>&nbsp;</label>
+          <button class="primary" id="color-get" type="button">Получить цветной кадр</button>
+        </div>
+      </div>
+      <div class="frame-wrap" id="color-frame-wrap" hidden>
+        <img class="frame" id="color-frame-img" alt="Цветной кадр сцены" />
+        <div class="roi-box" id="color-roi-box" hidden></div>
+      </div>
+      <div id="color-meta" class="roi-meta"></div>
+      <div id="color-error" class="edit-error"></div>
+    </div>
+    <div class="block">
       <h3>Правка сцены</h3>
       <form class="edit-form" id="edit-form">
         <div class="row two">
@@ -323,6 +351,96 @@ async function selectScene(id) {
 
   el("edit-form").addEventListener("submit", saveEdit);
   initRegion(scene);
+  initColorFrame(scene);
+}
+
+// --- Цветной кадр сцены (REQ-00017) -----------------------------------------
+//
+// Цветной кадр берётся по требованию: пользователь выбирает формат (PNG или
+// JPEG q90) и жмёт кнопку. Видео заново не декодируется — ядро берёт один
+// кадр по времени сцены.
+
+function initColorFrame(scene) {
+  const button = el("color-get");
+  const wrap = el("color-frame-wrap");
+  const image = el("color-frame-img");
+
+  // Выделение живёт в пикселях бинаризованного кадра; ядро отдаёт его уже
+  // в координатах цветного кадра.
+  state.colorRoi = scene.roiColor || null;
+
+  if (scene.frameColor) {
+    showColorFrame(scene.frameColor);
+  } else {
+    wrap.hidden = true;
+  }
+
+  button.addEventListener("click", loadColorFrame);
+  image.addEventListener("load", () => drawColorRoi(state.colorRoi));
+}
+
+async function loadColorFrame() {
+  const scene = state.activeScene;
+  if (!scene) return;
+  const video = el("video-path").value.trim();
+  const error = el("color-error");
+  const button = el("color-get");
+  error.textContent = "";
+  if (!video) {
+    error.textContent = "укажи путь к видеозаписи — цветной кадр декодируется из неё";
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "Получаем…";
+  try {
+    const result = await invoke("color_frame", {
+      out: state.out,
+      video,
+      sceneId: scene.sceneId,
+      format: el("color-format").value,
+    });
+    scene.frameColor = result.frame;
+    state.colorRoi = result.roi || state.colorRoi;
+    await showColorFrame(result.frame, result.dataUrl);
+    setStatus(`цветной кадр сцены ${scene.sceneId} получен`, "ok");
+  } catch (err) {
+    error.textContent = String(err);
+  } finally {
+    button.disabled = false;
+    button.textContent = "Получить цветной кадр";
+  }
+}
+
+// Показать цветной кадр: свежий — по data-URL, сохранённый ранее — по
+// ссылке сцены.
+async function showColorFrame(frame, dataUrl) {
+  const wrap = el("color-frame-wrap");
+  const image = el("color-frame-img");
+  try {
+    const source = dataUrl || (await invoke("read_frame", { out: state.out, frame }));
+    image.src = source;
+    wrap.hidden = false;
+    el("color-meta").textContent = `кадр: ${frame}`;
+    drawColorRoi(state.colorRoi);
+  } catch (err) {
+    el("color-error").textContent = String(err);
+  }
+}
+
+// Выделение в координатах цветного кадра: рамка рисуется поверх картинки.
+function drawColorRoi(roi) {
+  const image = el("color-frame-img");
+  const box = el("color-roi-box");
+  if (!roi || !image.naturalWidth) {
+    box.hidden = true;
+    return;
+  }
+  const rect = image.getBoundingClientRect();
+  box.hidden = false;
+  box.style.left = `${(roi.x * rect.width) / image.naturalWidth}px`;
+  box.style.top = `${(roi.y * rect.height) / image.naturalHeight}px`;
+  box.style.width = `${(roi.width * rect.width) / image.naturalWidth}px`;
+  box.style.height = `${(roi.height * rect.height) / image.naturalHeight}px`;
 }
 
 // --- Фрагмент кадра (REQ-00015) --------------------------------------------

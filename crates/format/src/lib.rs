@@ -4,7 +4,8 @@
 //! REQ-00007 (join «сцена → реплики», состав записи сцены),
 //! REQ-00009 (версия пайплайна в метаданных), REQ-00010 (спикер у
 //! каждой реплики), REQ-00015 (ручное распознавание текста в выделенном
-//! фрагменте кадра: ROI, результаты и геометрия блоков).
+//! фрагменте кадра: ROI, результаты и геометрия блоков), REQ-00017
+//! (цветной кадр сцены по требованию: ссылка `frame_color`).
 
 use std::collections::BTreeMap;
 
@@ -121,6 +122,12 @@ pub struct Scene {
     /// Машинные блоки OCR с геометрией (REQ-00015).
     #[serde(default)]
     pub ocr_blocks: Vec<TextBlock>,
+    /// Ссылка на цветной кадр сцены (REQ-00017): `frames_color/s042.color.jpg`.
+    ///
+    /// Поле появляется только когда цветной кадр получен по требованию:
+    /// сцена сама указывает на свой кадр, и видно, у какой сцены его нет.
+    #[serde(default)]
+    pub frame_color: Option<String>,
 }
 
 /// Метаданные представления: версия пайплайна и параметры моделей.
@@ -261,6 +268,8 @@ mod tests {
         assert!(scene.roi.is_none());
         assert!(scene.ocr_regions.is_empty());
         assert!(scene.ocr_blocks.is_empty());
+        // Цветного кадра у сцены нет: поле появилось позже, в REQ-00017.
+        assert!(scene.frame_color.is_none());
     }
 
     #[test]
@@ -297,6 +306,7 @@ mod tests {
                 width: 120.0,
                 height: 30.0,
             }],
+            frame_color: None,
         };
         let line = serde_json::to_string(&scene).expect("сериализуется");
         assert!(line.contains("\"roi\""));
@@ -306,6 +316,29 @@ mod tests {
         assert_eq!(back.roi, Some(roi));
         assert_eq!(back.ocr_regions.len(), 1);
         assert_eq!(back.ocr_blocks.len(), 1);
+    }
+
+    #[test]
+    fn scene_carries_color_frame() {
+        // Сцена указывает на свой цветной кадр (REQ-00017): ссылка
+        // относительная, расширение — по выбранному формату.
+        let scene = Scene {
+            scene_id: 42,
+            t_start: "00:23:14.200".into(),
+            t_end: "00:23:41.000".into(),
+            frame: "frames/s042.png".into(),
+            ocr_text: String::new(),
+            visual_desc: String::new(),
+            utterances: Vec::new(),
+            motion: "static".into(),
+            hash: "9f2a".into(),
+            frame_color: Some("frames_color/s042.color.jpg".into()),
+            ..Default::default()
+        };
+        let line = serde_json::to_string(&scene).expect("сериализуется");
+        assert!(line.contains("\"frame_color\":\"frames_color/s042.color.jpg\""));
+        let back: Scene = serde_json::from_str(&line).expect("десериализуется");
+        assert_eq!(back.frame_color.as_deref(), Some("frames_color/s042.color.jpg"));
     }
 
     #[test]
