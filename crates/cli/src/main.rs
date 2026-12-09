@@ -39,6 +39,11 @@ asisay-video — компактное, поисковое представлен
                            результата: видео заново не декодируется.
                            Опции: --out <DIR>, --config <ПУТЬ>,
                            --context <ПУТЬ>.
+    frame-color           Цветной кадр сцены по требованию: кадр в
+                           натуральном разрешении, без бинаризации, из
+                           готового каталога результата.
+                           Опции: --out <DIR>, --video <ПУТЬ>, --scene <N>,
+                           --all, --format png|jpeg, --quality <1..100>.
     regress               Сравнить результат прогона с эталонным снапшотом:
                            расхождения перечисляются, регрессия — код 1.
                            Опции: --out <DIR>, --against <DIR>, --update.
@@ -73,6 +78,15 @@ asisay-video — компактное, поисковое представлен
     --config <ПУТЬ>        Конфигурация моделей агента.
     --context <ПУТЬ>       Файл контекста проекта.
 
+ОПЦИИ frame-color:
+    --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
+    --video <ПУТЬ>         Видеозапись: кадр декодируется из неё по времени
+                           сцены, пайплайн заново не прогоняется.
+    --scene <N>            Номер сцены: цветной кадр одной сцены.
+    --all                  Цветные кадры всех сцен (массовый прогон).
+    --format <png|jpeg>    Формат файла (по умолчанию jpeg, качество 90).
+    --quality <1..100>     Качество JPEG (по умолчанию 90).
+
 ОПЦИИ region-ocr:
     --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
     --scene <N>            Номер сцены.
@@ -92,6 +106,7 @@ asisay-video — компактное, поисковое представлен
     <DIR>/scenes.jsonl     Сцены: границы, кадр, OCR, описание, реплики.
     <DIR>/transcript.json  Реплики: время, спикер, текст.
     <DIR>/frames/*.png     Кадры-скриншоты сцен.
+    <DIR>/frames_color/    Цветные кадры — по требованию, командой frame-color.
     <DIR>/index.db         Полнотекстовый индекс (SQLite FTS5).
     <DIR>/representation.md Компактное представление записи (сцена → реплики).
     <DIR>/meta.json        Версия пайплайна и параметры слоёв.
@@ -104,6 +119,8 @@ asisay-video — компактное, поисковое представлен
     asisay-video region-ocr --scene 12 --roi 240,80,520,140 --out ./out
     asisay-video region-ocr --scene 12 --rollback --out ./out
     asisay-video desc --out ./out --config ./asisay-video.yaml
+    asisay-video frame-color --scene 12 --video ./meeting.mp4 --out ./out
+    asisay-video frame-color --scene 12 --video ./meeting.mp4 --out ./out --format png
 ";
 
 /// Ошибка команды: код возврата и сообщение.
@@ -158,6 +175,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "edit" => cmd_edit(&args[1..]).map_err(CliError::from),
         "region-ocr" => cmd_region_ocr(&args[1..]).map_err(CliError::from),
         "desc" => cmd_desc(&args[1..]).map_err(CliError::from),
+        "frame-color" => cmd_frame_color(&args[1..]).map_err(CliError::from),
         "regress" => cmd_regress(&args[1..]),
         "rebuild" => cmd_rebuild(&args[1..]).map_err(CliError::from),
         other => Err(format!("неизвестная команда: {other} (см. help)").into()),
@@ -799,6 +817,118 @@ fn cmd_desc(args: &[String]) -> Result<(), String> {
     if stats.payload_bytes > 0 {
         println!("отправлено кадров: {} КБ", stats.payload_bytes / 1024);
     }
+    println!("результат: {}", out.display());
+    Ok(())
+}
+
+/// `frame-color --out DIR --video PATH [--scene N | --all] [--format png|jpeg]`
+///
+/// Цветной кадр сцены по требованию (REQ-00017): кадр декодируется из
+/// видеозаписи по времени сцены — пайплайн заново не прогоняется. Формат
+/// выбирает пользователь: PNG (чёткость) или JPEG q90 (экономия места), по
+/// умолчанию JPEG q90. Ссылка на кадр пишется в сцену полем `frame_color`.
+fn cmd_frame_color(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut video: Option<PathBuf> = None;
+    let mut scene: Option<u32> = None;
+    let mut all = false;
+    let mut params = asisay_video_core::frame::color::ColorParams::default();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--video" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--video требует значения".to_string())?;
+                video = Some(PathBuf::from(value));
+            }
+            "--scene" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--scene требует значения".to_string())?;
+                scene = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--scene: не число: {value}"))?,
+                );
+            }
+            "--all" => all = true,
+            "--format" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--format требует значения".to_string())?;
+                params.format = asisay_video_core::frame::color::ColorFormat::parse(value)
+                    .ok_or_else(|| {
+                        format!("--format: неизвестный формат: {value} (png | jpeg)")
+                    })?;
+            }
+            "--quality" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--quality требует значения".to_string())?;
+                let quality: u8 = value
+                    .parse()
+                    .map_err(|_| format!("--quality: не число: {value}"))?;
+                if !(1..=100).contains(&quality) {
+                    return Err("--quality: должно быть от 1 до 100".to_string());
+                }
+                params.jpeg_quality = quality;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    let video = video.ok_or_else(|| "frame-color требует --video <ПУТЬ>".to_string())?;
+    if !video.exists() {
+        return Err(format!("файл не найден: {}", video.display()));
+    }
+    if all && scene.is_some() {
+        return Err("--scene и --all вместе нельзя".to_string());
+    }
+    if !all && scene.is_none() {
+        return Err("frame-color требует --scene <N> или --all".to_string());
+    }
+
+    let tools = asisay_video_core::scene::FfmpegTools::from_env();
+    let ids: Vec<u32> = match scene {
+        Some(id) => vec![id],
+        None => Vec::new(),
+    };
+    let outcomes =
+        asisay_video_core::frame::color::color_frames(&out, &video, &ids, &params, &tools)
+            .map_err(|e| e.to_string())?;
+
+    for outcome in &outcomes {
+        println!(
+            "сцена {}: цветной кадр {}",
+            outcome.scene.scene_id, outcome.relative
+        );
+        if let Some(roi) = outcome.roi_color {
+            println!(
+                "  выделение в координатах цветного кадра: {:.0},{:.0},{:.0},{:.0}",
+                roi.x, roi.y, roi.width, roi.height
+            );
+        }
+    }
+    println!("кадров: {}", outcomes.len());
     println!("результат: {}", out.display());
     Ok(())
 }

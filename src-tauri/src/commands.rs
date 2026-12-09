@@ -74,6 +74,12 @@ pub struct SceneView {
     pub t_end: String,
     /// Кадр сцены — путь относительно каталога представления.
     pub frame: String,
+    /// Цветной кадр сцены — путь относительно каталога представления
+    /// (REQ-00017); пусто — цветной кадр не запрашивали.
+    pub frame_color: Option<String>,
+    /// Выделение сцены в координатах цветного кадра (REQ-00017): фактор
+    /// апскейла берётся из `meta.json`.
+    pub roi_color: Option<RoiView>,
     /// Распознанный текст кадра.
     pub ocr_text: String,
     /// Описание сцены.
@@ -302,7 +308,11 @@ pub fn run_pipeline(
 pub fn load_scenes(out: String) -> Result<Vec<SceneView>, String> {
     let out = PathBuf::from(out);
     let scenes = pipeline::read_scenes(&out).map_err(|e| e.to_string())?;
-    Ok(scenes.iter().map(scene_view).collect())
+    let upscale = frame_upscale(&out);
+    Ok(scenes
+        .iter()
+        .map(|scene| scene_view(scene, upscale))
+        .collect())
 }
 
 /// Найти по представлению: по тексту кадра и по транскрипту.
@@ -353,7 +363,91 @@ pub fn list_frames(out: String) -> Result<Vec<String>, String> {
 pub fn read_frame(out: String, frame: String) -> Result<String, String> {
     let path = edit::frame_path(&PathBuf::from(&out), &frame);
     let bytes = std::fs::read(&path).map_err(|e| format!("кадр не прочитан: {e}"))?;
-    Ok(format!("data:image/png;base64,{}", base64_encode(&bytes)))
+    Ok(data_url(&bytes, &frame))
+}
+
+/// Цветной кадр сцены — по требованию (REQ-00017).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorFrameView {
+    /// Сцена после получения кадра.
+    pub scene: SceneView,
+    /// Путь к кадру относительно каталога представления.
+    pub frame: String,
+    /// Кадр как data-URL — интерфейс показывает его без файловой системы.
+    pub data_url: String,
+    /// Выделение сцены в координатах цветного кадра (если есть).
+    pub roi: Option<RoiView>,
+}
+
+/// Получить цветной кадр сцены по требованию (REQ-00017).
+///
+/// Кадр декодируется из видеозаписи по времени сцены — пайплайн заново не
+/// прогоняется. Формат выбирает пользователь: `png` или `jpeg` (по
+/// умолчанию JPEG q90). Сцена получает ссылку на свой цветной кадр
+/// (`frame_color`), выделение — координаты в системе цветного кадра.
+#[tauri::command]
+pub fn color_frame(
+    out: String,
+    video: String,
+    scene_id: u32,
+    format: Option<String>,
+) -> Result<ColorFrameView, String> {
+    let out = PathBuf::from(out);
+    let video = PathBuf::from(video);
+    if !video.is_file() {
+        return Err(format!("файл не найден: {}", video.display()));
+    }
+
+    let mut params = asisay_video_core::frame::color::ColorParams::default();
+    if let Some(name) = format.as_deref() {
+        if !name.trim().is_empty() {
+            params.format = asisay_video_core::frame::color::ColorFormat::parse(name)
+                .ok_or_else(|| {
+                    format!("неизвестный формат цветного кадра: {name} (png | jpeg)")
+                })?;
+        }
+    }
+
+    let tools = asisay_video_core::scene::FfmpegTools::from_env();
+    let outcomes = asisay_video_core::frame::color::color_frames(
+        &out,
+        &video,
+        &[scene_id],
+        &params,
+        &tools,
+    )
+    .map_err(|e| e.to_string())?;
+    let outcome = outcomes
+        .into_iter()
+        .next()
+        .ok_or_else(|| "цветной кадр не получен".to_string())?;
+
+    let path = edit::frame_path(&out, &outcome.relative);
+    let bytes = std::fs::read(&path).map_err(|e| format!("кадр не прочитан: {e}"))?;
+    Ok(ColorFrameView {
+        scene: scene_view(&outcome.scene, frame_upscale(&out)),
+        frame: outcome.relative.clone(),
+        data_url: data_url(&bytes, &outcome.relative),
+        roi: outcome.roi_color.map(RoiView::from),
+    })
+}
+
+/// Кадр как data-URL: тип — по расширению (цветной кадр бывает JPEG).
+fn data_url(bytes: &[u8], path: &str) -> String {
+    let lower = path.to_ascii_lowercase();
+    let mime = if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    format!("data:{mime};base64,{}", base64_encode(bytes))
+}
+
+/// Фактор апскейла кадра из метаданных — для пересчёта координат выделения
+/// в систему цветного кадра (REQ-00017).
+fn frame_upscale(out: &Path) -> Option<u32> {
+    asisay_video_core::frame::color::upscale_from_meta(&pipeline::read_meta(out)).ok()
 }
 
 /// Править сцену: границы по времени и выбор кадра (REQ-00012).
@@ -378,7 +472,7 @@ pub fn update_scene(
     let outcome =
         edit::apply_edit(&out, &edit, &RunParams::default()).map_err(|e| e.to_string())?;
     Ok(EditResult {
-        scene: scene_view(&outcome.scene),
+        scene: scene_view(&outcome.scene, frame_upscale(&out)),
         scenes: outcome.scenes,
         utterances: outcome.utterances,
         representation_tokens: outcome.representation_tokens,
@@ -431,7 +525,7 @@ pub fn apply_region(
     let applied = asisay_video_core::region::apply(&out, scene_id, &outcome, &RunParams::default())
         .map_err(|e| e.to_string())?;
     Ok(EditResult {
-        scene: scene_view(&applied.scene),
+        scene: scene_view(&applied.scene, frame_upscale(&out)),
         scenes: applied.scenes,
         utterances: applied.utterances,
         representation_tokens: applied.representation_tokens,
@@ -446,7 +540,7 @@ pub fn rollback_region(out: String, scene_id: u32) -> Result<EditResult, String>
         asisay_video_core::region::rollback(&out, scene_id, &RunParams::default())
             .map_err(|e| e.to_string())?;
     Ok(EditResult {
-        scene: scene_view(&applied.scene),
+        scene: scene_view(&applied.scene, frame_upscale(&out)),
         scenes: applied.scenes,
         utterances: applied.utterances,
         representation_tokens: applied.representation_tokens,
@@ -537,12 +631,21 @@ pub fn build_params(request: &RunRequest) -> RunParams {
 }
 
 /// Сцена ядра → сцена интерфейса.
-fn scene_view(scene: &asisay_video_format::Scene) -> SceneView {
+///
+/// `upscale` — фактор апскейла кадра из метаданных: по нему выделение
+/// переводится из пикселей бинаризованного кадра в пиксели цветного
+/// (REQ-00017).
+fn scene_view(scene: &asisay_video_format::Scene, upscale: Option<u32>) -> SceneView {
     SceneView {
         scene_id: scene.scene_id,
         t_start: scene.t_start.clone(),
         t_end: scene.t_end.clone(),
         frame: scene.frame.clone(),
+        frame_color: scene.frame_color.clone(),
+        roi_color: scene.roi.map(|roi| {
+            let factor = upscale.unwrap_or(1);
+            RoiView::from(asisay_video_core::frame::color::map_roi_to_color(&roi, factor))
+        }),
         ocr_text: scene.ocr_text.clone(),
         visual_desc: scene.visual_desc.clone(),
         utterances: scene
@@ -693,10 +796,48 @@ mod tests {
             hash: "0".into(),
             ..Default::default()
         };
-        let view = scene_view(&scene);
+        let view = scene_view(&scene, Some(3));
         assert_eq!(view.scene_id, 7);
         assert_eq!(view.utterances.len(), 1);
         assert_eq!(view.utterances[0].speaker, "S1");
+    }
+
+    #[test]
+    fn scene_view_carries_color_frame_and_mapped_selection() {
+        // Сцена указывает на свой цветной кадр (REQ-00017), а выделение
+        // отдаётся в координатах цветного кадра: бинаризованный кадр
+        // втрое больше натурального.
+        let scene = asisay_video_format::Scene {
+            scene_id: 7,
+            t_start: "00:00:10.000".into(),
+            t_end: "00:00:20.000".into(),
+            frame: "frames/s007.png".into(),
+            ocr_text: String::new(),
+            visual_desc: String::new(),
+            utterances: Vec::new(),
+            motion: "static".into(),
+            hash: "0".into(),
+            roi: Some(asisay_video_format::Roi {
+                x: 300.0,
+                y: 150.0,
+                width: 600.0,
+                height: 120.0,
+            }),
+            frame_color: Some("frames_color/s007.color.jpg".into()),
+            ..Default::default()
+        };
+        let view = scene_view(&scene, Some(3));
+        assert_eq!(
+            view.frame_color.as_deref(),
+            Some("frames_color/s007.color.jpg")
+        );
+        let roi = view
+            .roi_color
+            .expect("выделение в координатах цветного кадра");
+        assert_eq!(roi.x, 100.0);
+        assert_eq!(roi.y, 50.0);
+        assert_eq!(roi.width, 200.0);
+        assert_eq!(roi.height, 40.0);
     }
 
     #[test]
