@@ -19,7 +19,11 @@
 
 use std::path::Path;
 
-use asisay_video_format::{parse_timecode, Scene, Transcript, Utterance};
+use asisay_video_format::{parse_timecode, Scene, Utterance};
+// `Transcript` нужен только тестам (make_transcript) — в обычной сборке импорт
+// был бы неиспользуемым и давал предупреждение.
+#[cfg(test)]
+use asisay_video_format::Transcript;
 
 use crate::pipeline;
 
