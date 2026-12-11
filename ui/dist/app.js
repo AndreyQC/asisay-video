@@ -44,6 +44,29 @@ function snippet(text, limit) {
   return clean.length > limit ? clean.slice(0, limit) + "…" : clean;
 }
 
+// Таймкод `ЧЧ:ММ:СС.мс` в секунды. Время в записи сцены — строка, поэтому
+// разбор нужен и плееру, и таймлайну (REQ-00018, REQ-00019).
+function parseTimecode(value) {
+  const parts = String(value || "").trim().split(":");
+  if (parts.length !== 3) return 0;
+  const hours = Number(parts[0]);
+  const minutes = Number(parts[1]);
+  const seconds = Number(parts[2]);
+  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
+    return 0;
+  }
+  return hours * 3600 + minutes * 60 + seconds;
+}
+
+// Миллисекунды в человекочитаемое время `ЧЧ:ММ:СС`.
+function formatDuration(ms) {
+  const total = Math.max(0, Math.floor((ms || 0) / 1000));
+  const h = String(Math.floor(total / 3600)).padStart(2, "0");
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const s = String(total % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
+
 // --- Этапы пайплайна -------------------------------------------------------
 
 async function initStages() {
@@ -188,6 +211,493 @@ function onFailed(event) {
   setStatus(String(event.payload), "error");
 }
 
+// --- Воспроизведение записи (REQ-00019) -------------------------------------
+//
+// Запись отдаётся локальным протоколом приложения: файл как есть, без
+// перекодирования, с range-запросами — перемотка не перечитывает файл
+// целиком. Звук включён по умолчанию.
+
+const player = {
+  video: null,
+  // Последний ответ ядра о записи: путь, длительность, доступность.
+  media: null,
+  muted: false,
+};
+
+function initPlayer() {
+  const video = el("player");
+  player.video = video;
+  // Звук включён по умолчанию (решение владельца 11.12).
+  video.volume = 1;
+  video.muted = false;
+
+  video.addEventListener("timeupdate", onPlayerTime);
+  video.addEventListener("loadedmetadata", onPlayerTime);
+  video.addEventListener("error", onPlayerError);
+
+  el("media-pick").addEventListener("click", pickAndSetMedia);
+  el("media-reload").addEventListener("click", loadMedia);
+  el("player-go").addEventListener("click", goToMoment);
+  el("player-prev").addEventListener("click", () => stepScene(-1));
+  el("player-next").addEventListener("click", () => stepScene(1));
+  el("player-volume").addEventListener("input", (event) => {
+    video.volume = Number(event.target.value);
+    video.muted = false;
+    player.muted = false;
+    el("player-mute").textContent = "Звук: вкл";
+  });
+  el("player-mute").addEventListener("click", toggleMute);
+}
+
+// Запись из метаданных результата: ссылка лежит в `meta.json` и переживает
+// перезапуск интерфейса.
+async function loadMedia() {
+  const out = el("out-path").value.trim();
+  if (!out) return;
+  try {
+    const view = await invoke("media_source", { out });
+    applyMedia(view);
+  } catch (error) {
+    showMediaError(String(error));
+  }
+}
+
+function applyMedia(view) {
+  player.media = view;
+  const video = el("player");
+  const error = el("media-error");
+
+  if (!view.available) {
+    video.removeAttribute("src");
+    video.load();
+    video.hidden = true;
+    el("media-meta").textContent = "";
+    showMediaError(view.error || "запись недоступна");
+    return;
+  }
+
+  error.hidden = true;
+  video.hidden = false;
+  if (video.getAttribute("src") !== view.url) {
+    video.setAttribute("src", view.url);
+    video.load();
+  }
+  el("media-meta").textContent = `${view.path} · ${formatDuration(view.durationMs)}`;
+}
+
+function showMediaError(message) {
+  const error = el("media-error");
+  error.hidden = false;
+  error.textContent = message;
+}
+
+// Запись указана вручную: файл перемещён или удалён.
+async function pickAndSetMedia() {
+  const out = el("out-path").value.trim();
+  if (!out) {
+    setStatus("укажи каталог результата", "error");
+    return;
+  }
+  const selected = await invoke("pick_video");
+  if (!selected) return;
+  try {
+    const view = await invoke("set_media", { out, path: selected });
+    applyMedia(view);
+    if (view.available) {
+      setStatus(`запись подключена: ${view.path}`, "ok");
+    } else {
+      showMediaError(view.error || "запись недоступна");
+    }
+  } catch (error) {
+    showMediaError(String(error));
+  }
+}
+
+// Кодек не поддерживается или файл не читается: понятное сообщение без
+// падения — перекодирование не выполняется.
+function onPlayerError() {
+  showMediaError(
+    "запись не проигрывается: кодек не поддерживается или файл недоступен — " +
+      "перекодирование не выполняется"
+  );
+}
+
+function onPlayerTime() {
+  const video = player.video;
+  if (!video) return;
+  const duration = Number.isFinite(video.duration) ? video.duration : 0;
+  el("player-time").textContent = `${formatDuration(video.currentTime * 1000)} / ${formatDuration(duration * 1000)}`;
+  highlightSceneAt(video.currentTime);
+}
+
+// Играть с произвольного момента: таймкод или секунды.
+function goToMoment() {
+  const raw = el("player-moment").value.trim();
+  if (!raw) return;
+  const seconds = raw.includes(":") ? parseTimecode(raw) : Number(raw);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    setStatus("некорректный момент", "error");
+    return;
+  }
+  playFrom(seconds);
+}
+
+// Смотреть с позиции: начало сцены, реплики или произвольный момент.
+function playFrom(seconds) {
+  const video = player.video;
+  if (!video || !video.getAttribute("src")) {
+    setStatus("запись не подключена", "error");
+    return;
+  }
+  video.currentTime = Math.max(0, seconds);
+  const attempt = video.play();
+  if (attempt && typeof attempt.catch === "function") {
+    attempt.catch(() => {
+      // Браузер может запретить автозапуск — сообщение понятнее падения.
+      showMediaError("воспроизведение не началось: нажмите play в плеере");
+    });
+  }
+}
+
+// Переход к соседней сцене: по кнопке, как в плеере.
+function stepScene(direction) {
+  const scene = currentScene();
+  if (!scene) return;
+  const scenes = state.scenes;
+  const index = scenes.findIndex((item) => item.sceneId === scene.sceneId);
+  const next = scenes[index + direction];
+  if (!next) return;
+  playFrom(parseTimecode(next.tStart));
+  selectScene(next.sceneId);
+}
+
+function toggleMute() {
+  const video = player.video;
+  if (!video) return;
+  player.muted = !video.muted;
+  video.muted = player.muted;
+  el("player-mute").textContent = player.muted ? "Звук: выкл" : "Звук: вкл";
+}
+
+// Сцена под моментом воспроизведения.
+function sceneAt(seconds) {
+  return (
+    state.scenes.find((scene) => {
+      const start = parseTimecode(scene.tStart);
+      const end = parseTimecode(scene.tEnd);
+      return seconds >= start && seconds < end;
+    }) || null
+  );
+}
+
+// Текущая сцена: выбранная пользователем или та, что сейчас играет.
+function currentScene() {
+  if (player.video && player.video.getAttribute("src")) {
+    const playing = sceneAt(player.video.currentTime);
+    if (playing) return playing;
+  }
+  return state.activeScene;
+}
+
+// Подсветка текущей сцены при воспроизведении (REQ-00018, REQ-00019).
+function highlightSceneAt(seconds) {
+  const scene = sceneAt(seconds);
+  const id = scene ? scene.sceneId : null;
+  el("scene-list")
+    .querySelectorAll(".scene")
+    .forEach((item) => {
+      item.classList.toggle("playing", parseInt(item.dataset.scene, 10) === id);
+    });
+  if (state.onCurrentScene) state.onCurrentScene(id);
+}
+
+
+
+// --- Таймлайн сцен (REQ-00018) ----------------------------------------------
+//
+// Таймлайн — представление, а не новый слой данных: он строится из
+// готовых `scenes.jsonl` и `transcript.json`, повторный прогон пайплайна не
+// нужен. Шкала линейная: время → положение, ширина блока пропорциональна
+// длительности сцены. Кадры сцен заранее не грузятся — иначе интерфейс
+// открыл бы 121 кадр.
+
+const timeline = {
+  // Множитель масштаба к масштабу «вся запись».
+  zoom: 1,
+  // Пикселей в секунду при текущем масштабе.
+  pxPerSecond: 0,
+  // Длительность шкалы, с.
+  duration: 0,
+  // Момент под курсором, с.
+  cursor: null,
+};
+
+// Шаг меток времени: подбирается так, чтобы подписи не наезжали друг на
+// друга (не ближе 70 px).
+const TIMELINE_STEPS = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+
+function initTimeline() {
+  el("timeline-zoom").addEventListener("input", (event) => {
+    timeline.zoom = Number(event.target.value);
+    renderTimeline();
+  });
+  el("timeline-fit").addEventListener("click", () => {
+    timeline.zoom = 1;
+    el("timeline-zoom").value = "1";
+    renderTimeline();
+  });
+  el("timeline-play").addEventListener("click", () => {
+    if (timeline.cursor === null) {
+      setStatus("укажите момент на шкале", "error");
+      return;
+    }
+    playFrom(timeline.cursor);
+  });
+
+  // Текущая сцена подсвечивается на шкале при воспроизведении.
+  state.onCurrentScene = (id) => {
+    el("timeline-blocks")
+      .querySelectorAll(".timeline-block")
+      .forEach((block) => {
+        block.classList.toggle(
+          "current",
+          id !== null && parseInt(block.dataset.scene, 10) === id
+        );
+      });
+  };
+}
+
+// Сцены по времени: порядок шкалы задаётся временем, а не идентификатором.
+function sortedScenes() {
+  return state.scenes
+    .slice()
+    .sort((a, b) => parseTimecode(a.tStart) - parseTimecode(b.tStart));
+}
+
+// Длительность шкалы: конец последней сцены, но не меньше длительности
+// записи из метаданных.
+function timelineDuration() {
+  let end = 0;
+  for (const scene of sortedScenes()) {
+    end = Math.max(end, parseTimecode(scene.tEnd));
+  }
+  if (player.media && player.media.durationMs) {
+    end = Math.max(end, player.media.durationMs / 1000);
+  }
+  return end;
+}
+
+function tickStep(pxPerSecond) {
+  for (const step of TIMELINE_STEPS) {
+    if (step * pxPerSecond >= 70) return step;
+  }
+  return TIMELINE_STEPS[TIMELINE_STEPS.length - 1];
+}
+
+function renderTimeline() {
+  const scenes = sortedScenes();
+  const strip = el("timeline");
+  const blocks = el("timeline-blocks");
+  const ticks = el("timeline-ticks");
+  const scroll = el("timeline-scroll");
+
+  if (!scenes.length) {
+    blocks.innerHTML = "";
+    ticks.innerHTML = "";
+    strip.style.width = "100%";
+    el("timeline-meta").textContent = "";
+    return;
+  }
+
+  const duration = timelineDuration();
+  const available = Math.max(320, scroll.clientWidth - 16);
+  const fit = duration > 0 ? available / duration : 1;
+  const pxPerSecond = fit * timeline.zoom;
+  timeline.pxPerSecond = pxPerSecond;
+  timeline.duration = duration;
+
+  const width = Math.max(available, duration * pxPerSecond);
+  strip.style.width = `${width}px`;
+
+  blocks.innerHTML = scenes
+    .map((scene) => {
+      const start = parseTimecode(scene.tStart);
+      const end = parseTimecode(scene.tEnd);
+      const left = start * pxPerSecond;
+      // Ширина пропорциональна длительности; минимальный пиксель — чтобы
+      // короткая сцена не схлопнулась (допуск приёмки — 1 px).
+      const blockWidth = Math.max(1, (end - start) * pxPerSecond);
+      const label =
+        blockWidth > 70 ? `<span class="timeline-label">${scene.tStart.slice(0, 8)}</span>` : "";
+      const utterances = (scene.utterances || [])
+        .map((utterance) => {
+          const uStart = parseTimecode(utterance.tStart);
+          const uEnd = parseTimecode(utterance.tEnd);
+          const offset = (uStart - start) * pxPerSecond;
+          const uWidth = Math.max(1, (uEnd - uStart) * pxPerSecond);
+          return `<span class="timeline-utterance" style="left:${offset}px;width:${uWidth}px"></span>`;
+        })
+        .join("");
+      return (
+        `<div class="timeline-block${scene.disabled ? " cut" : ""}" data-scene="${scene.sceneId}" ` +
+        `style="left:${left}px;width:${blockWidth}px" ` +
+        `title="Сцена ${scene.sceneId} · ${scene.tStart} — ${scene.tEnd}${scene.disabled ? " · не распознавать" : ""}">` +
+        label +
+        utterances +
+        `</div>`
+      );
+    })
+    .join("");
+
+  const step = tickStep(pxPerSecond);
+  let tickHtml = "";
+  for (let t = 0; t <= duration; t += step) {
+    tickHtml +=
+      `<div class="timeline-tick" style="left:${t * pxPerSecond}px">` +
+      `<span>${formatDuration(t * 1000)}</span></div>`;
+  }
+  ticks.innerHTML = tickHtml;
+
+  el("timeline-meta").textContent =
+    `${scenes.length} сцен · ${formatDuration(duration * 1000)} · ×${timeline.zoom}`;
+  el("timeline-scale").textContent = `${Math.round(pxPerSecond)} px/с`;
+
+  // Блоки и реплики — по событию делегата: список перерисовывается целиком.
+  blocks.onclick = (event) => {
+    const block = event.target.closest(".timeline-block");
+    if (!block) return;
+    const id = parseInt(block.dataset.scene, 10);
+    selectScene(id);
+  };
+
+  const placeCursor = (event) => {
+    const rect = strip.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    timeline.cursor = Math.max(0, Math.min(duration, x / pxPerSecond));
+    el("timeline-cursor").style.left = `${x}px`;
+    el("timeline-cursor-label").textContent = formatDuration(timeline.cursor * 1000);
+  };
+  strip.onclick = placeCursor;
+  strip.ondblclick = (event) => {
+    placeCursor(event);
+    playFrom(timeline.cursor);
+  };
+}
+
+// --- Операции со сценой: разбивка, слияние, выключка ------------------------
+//
+// Разбивка делит сцену по выбранному моменту, слияние — только с соседней
+// сценой без зазора, выключка помечает сцену «не распознавать» (REQ-00020,
+// REQ-00021).
+
+// Момент разбивки в миллисекундах: из поля момента или из позиции плеера.
+function splitMomentMs(scene) {
+  const raw = el("player-moment").value.trim();
+  if (raw) {
+    const seconds = raw.includes(":") ? parseTimecode(raw) : Number(raw);
+    if (!Number.isFinite(seconds)) return null;
+    return Math.round(seconds * 1000);
+  }
+  const video = player.video;
+  if (video && video.getAttribute("src")) {
+    return Math.round((video.currentTime || 0) * 1000);
+  }
+  // Без плеера — середина сцены.
+  return Math.round((scene.tStartMs + scene.tEndMs) / 2);
+}
+
+async function splitActiveScene() {
+  const scene = state.activeScene;
+  if (!scene) return;
+  const error = el("scene-op-error");
+  error.textContent = "";
+  const atMs = splitMomentMs(scene);
+  if (atMs === null || atMs <= scene.tStartMs || atMs >= scene.tEndMs) {
+    error.textContent = "момент разбивки должен быть внутри сцены";
+    return;
+  }
+  try {
+    const result = await invoke("split_scene", {
+      out: state.out,
+      sceneId: scene.sceneId,
+      atMs,
+      video: el("video-path").value.trim() || null,
+    });
+    setStatus(
+      `сцена ${result.first.sceneId} разбита: ${result.first.tStart} — ${result.first.tEnd} и ` +
+        `${result.second.tStart} — ${result.second.tEnd}; пересобрано ${result.scenes} сцен, ` +
+        `${result.utterances} реплик`,
+      "ok"
+    );
+    await loadScenes();
+    await selectScene(result.second.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
+}
+
+async function mergeWithNext() {
+  const scene = state.activeScene;
+  if (!scene) return;
+  const error = el("scene-op-error");
+  error.textContent = "";
+  const scenes = sortedScenes();
+  const index = scenes.findIndex((item) => item.sceneId === scene.sceneId);
+  const next = scenes[index + 1];
+  if (!next) {
+    error.textContent = "следующей сцены нет";
+    return;
+  }
+  try {
+    const result = await invoke("merge_scenes", {
+      out: state.out,
+      firstId: scene.sceneId,
+      secondId: next.sceneId,
+    });
+    setStatus(
+      `сцены ${scene.sceneId} и ${next.sceneId} слиты в ${result.scene.sceneId}; ` +
+        `идентификатор ${result.archivedId} ушёл в архив; пересобрано ${result.scenes} сцен`,
+      "ok"
+    );
+    await loadScenes();
+    await selectScene(result.scene.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
+}
+
+async function toggleCut() {
+  const scene = state.activeScene;
+  if (!scene) return;
+  const error = el("scene-op-error");
+  error.textContent = "";
+  const enabled = !scene.disabled;
+  const reason = enabled ? el("cut-reason").value.trim() : null;
+  try {
+    const result = await invoke("set_cut", {
+      out: state.out,
+      sceneId: scene.sceneId,
+      enabled,
+      reason,
+      video: el("video-path").value.trim() || null,
+    });
+    const state_ = enabled ? "выключена" : "вернуна в обработку";
+    setStatus(
+      `сцена ${scene.sceneId} ${state_}; выключено сцен: ${result.scenes.length}, ` +
+        `времени: ${result.totalMs} мс, кадров сэкономлено: ${result.framesSaved}, ` +
+        `токенов представления: ~${result.tokensSaved}`,
+      "ok"
+    );
+    if (result.notRestored && result.notRestored.length) {
+      error.textContent = `не восстановлены (нужна исходная запись): ${result.notRestored.join(", ")}`;
+    }
+    await loadScenes();
+    await selectScene(scene.sceneId);
+  } catch (err) {
+    error.textContent = String(err);
+  }
+}
+
 // --- Сцены -----------------------------------------------------------------
 
 async function loadScenes() {
@@ -202,6 +712,9 @@ async function loadScenes() {
     state.scenes = scenes;
     el("scene-count").textContent = scenes.length ? String(scenes.length) : "";
     renderScenes();
+    renderTimeline();
+    // Запись подключается по ссылке из метаданных: прогон заново не нужен.
+    await loadMedia();
   } catch (error) {
     setStatus(String(error), "error");
   }
@@ -216,9 +729,10 @@ function renderScenes() {
   list.innerHTML = state.scenes
     .map(
       (scene) =>
-        `<div class="scene" data-scene="${scene.sceneId}">` +
-        `<div class="scene-head"><span>Сцена ${scene.sceneId}</span>` +
-        `<span class="time">${scene.tStart.slice(0, 8)} — ${scene.tEnd.slice(0, 8)}</span></div>` +
+        `<div class="scene${scene.disabled ? " cut" : ""}" data-scene="${scene.sceneId}">` +
+        `<div class="scene-head"><span>${scene.tStart.slice(0, 8)} — ${scene.tEnd.slice(0, 8)}</span>` +
+        `<span class="time">#${scene.sceneId}</span></div>` +
+        (scene.disabled ? `<div class="cut-badge">не распознавать</div>` : "") +
         `<div class="ocr">${escapeHtml(snippet(scene.ocrText, 90) || "без текста")}</div>` +
         `<div class="utterance-count">${scene.utterances.length} реплик</div>` +
         `</div>`
@@ -244,7 +758,7 @@ async function selectScene(id) {
       item.classList.toggle("active", parseInt(item.dataset.scene, 10) === id);
     });
 
-  el("detail-title").textContent = `Сцена ${scene.sceneId}`;
+  el("detail-title").textContent = `Сцена #${scene.sceneId}${scene.disabled ? " · не распознавать" : ""}`;
   const frame = await invoke("read_frame", { out: state.out, frame: scene.frame });
   const frames = await invoke("list_frames", { out: state.out });
 
@@ -274,13 +788,25 @@ async function selectScene(id) {
       <div id="roi-error" class="edit-error"></div>
     </div>
     <div class="block">
+      <h3>Воспроизведение</h3>
+      <p class="hint">
+        Исходная запись играется как есть: звук включён, перемотка не
+        перечитывает файл целиком.
+      </p>
+      <div class="row">
+        <button class="primary" id="scene-play" type="button">Смотреть с начала сцены</button>
+      </div>
+    </div>
+    <div class="block">
       <h3>Реплики</h3>
       <div class="utterances">${
         scene.utterances.length
           ? scene.utterances
               .map(
                 (utterance) =>
-                  `<div class="utterance"><span class="who">${escapeHtml(
+                  `<div class="utterance" data-time="${utterance.tStart}">` +
+                  `<button class="utterance-play" type="button" title="Слушать с начала реплики">▶</button>` +
+                  `<span class="who">${escapeHtml(
                     utterance.speaker
                   )}</span>${escapeHtml(utterance.text)}</div>`
               )
@@ -313,6 +839,24 @@ async function selectScene(id) {
       </div>
       <div id="color-meta" class="roi-meta"></div>
       <div id="color-error" class="edit-error"></div>
+    </div>
+    <div class="block">
+      <h3>Операции со сценой</h3>
+      <p class="hint">
+        Разбивка — по позиции плеера (или по полю момента), слияние — только
+        с соседней сценой без зазора. Идентификатор сцены — её начало в
+        миллисекундах, он не меняется.
+      </p>
+      <div class="field">
+        <label for="cut-reason">Причина выключки</label>
+        <input id="cut-reason" type="text" placeholder="пауза, шум, не по теме" spellcheck="false" />
+      </div>
+      <div class="row">
+        <button id="scene-split" type="button">Разбить по позиции плеера</button>
+        <button id="scene-merge" type="button">Слить со следующей</button>
+        <button id="scene-cut" type="button">${scene.disabled ? "Вернуть в обработку" : "Не распознавать"}</button>
+      </div>
+      <div id="scene-op-error" class="edit-error"></div>
     </div>
     <div class="block">
       <h3>Правка сцены</h3>
@@ -350,6 +894,21 @@ async function selectScene(id) {
     </div>`;
 
   el("edit-form").addEventListener("submit", saveEdit);
+  el("scene-play").addEventListener("click", () => {
+    playFrom(parseTimecode(scene.tStart));
+  });
+  el("scene-split").addEventListener("click", splitActiveScene);
+  el("scene-merge").addEventListener("click", mergeWithNext);
+  el("scene-cut").addEventListener("click", toggleCut);
+  // Реплика — точка старта воспроизведения (REQ-00019): щелчок по строке
+  // играет с её начала.
+  el("detail")
+    .querySelectorAll(".utterance[data-time]")
+    .forEach((item) => {
+      item.addEventListener("click", () => {
+        playFrom(parseTimecode(item.dataset.time));
+      });
+    });
   initRegion(scene);
   initColorFrame(scene);
 }
@@ -767,6 +1326,8 @@ function escapeHtml(text) {
 
 async function init() {
   await initStages();
+  initPlayer();
+  initTimeline();
   el("version").textContent = "pipeline " + (await invoke("pipeline_version"));
   listen("pipeline://progress", onProgress);
   listen("pipeline://finished", onFinished);

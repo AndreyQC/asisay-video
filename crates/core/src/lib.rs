@@ -9,6 +9,7 @@
 
 pub mod agent;
 pub mod asr;
+pub mod cuts;
 pub mod edit;
 pub mod frame;
 pub mod index;
@@ -18,6 +19,7 @@ pub mod progress;
 pub mod region;
 pub mod regress;
 pub mod scene;
+pub mod scene_ops;
 pub mod spawn;
 
 pub use asisay_video_format as format;

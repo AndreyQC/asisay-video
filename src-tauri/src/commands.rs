@@ -18,6 +18,7 @@ use asisay_video_core::{Stage, PIPELINE_VERSION};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
+use crate::media;
 use crate::state::AppState;
 
 /// Событие прогресса пайплайна: UI слушает его и обновляет этапы.
@@ -66,12 +67,18 @@ pub struct RunSummary {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SceneView {
-    /// Номер сцены.
+    /// Номер сцены — начало сцены в миллисекундах (REQ-00020).
     pub scene_id: u32,
     /// Начало сцены.
     pub t_start: String,
     /// Конец сцены.
     pub t_end: String,
+    /// Начало сцены, мс от начала записи (REQ-00020).
+    pub t_start_ms: u64,
+    /// Конец сцены, мс от начала записи (REQ-00020).
+    pub t_end_ms: u64,
+    /// Сцена выключена — «не распознавать» (REQ-00021).
+    pub disabled: bool,
     /// Кадр сцены — путь относительно каталога представления.
     pub frame: String,
     /// Цветной кадр сцены — путь относительно каталога представления
@@ -577,6 +584,376 @@ pub fn pick_out_dir(app: AppHandle) -> Option<String> {
     Some(selected.to_string())
 }
 
+/// Источник записи для воспроизведения (REQ-00019).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaView {
+    /// Адрес записи для `<video>`; пусто — играть нечем.
+    pub url: String,
+    /// Путь к записи на диске.
+    pub path: String,
+    /// Длительность записи, мс.
+    pub duration_ms: u64,
+    /// Ширина кадра, пиксели.
+    pub width: u32,
+    /// Высота кадра, пиксели.
+    pub height: u32,
+    /// Частота кадров.
+    pub fps: f64,
+    /// Запись доступна для воспроизведения.
+    pub available: bool,
+    /// Почему запись недоступна; пусто — всё в порядке.
+    pub error: String,
+}
+
+impl MediaView {
+    /// Запись недоступна — с понятным сообщением.
+    fn unavailable(path: &str, error: String) -> Self {
+        Self {
+            url: String::new(),
+            path: path.to_string(),
+            duration_ms: 0,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            available: false,
+            error,
+        }
+    }
+}
+
+/// Запись для воспроизведения: из метаданных результата (REQ-00019).
+///
+/// Ссылка на запись лежит в `meta.json`: она переживает перезапуск
+/// интерфейса, прогон заново не нужен. Если файл перемещён или удалён —
+/// интерфейс получает понятное сообщение и может указать запись вручную
+/// (команда `set_media`); остальные функции при этом работают.
+#[tauri::command]
+pub fn media_source(app: AppHandle, out: String) -> MediaView {
+    let out = PathBuf::from(out);
+    let Some(source) = pipeline::read_source(&out) else {
+        return MediaView::unavailable(
+            "",
+            "в метаданных нет ссылки на запись — укажите файл вручную".to_string(),
+        );
+    };
+
+    let path = PathBuf::from(&source.path);
+    if !path.is_file() {
+        return MediaView::unavailable(
+            &source.path,
+            format!("запись не найдена: {}", path.display()),
+        );
+    }
+
+    if let Err(error) = set_media_source(&app, &path) {
+        return MediaView::unavailable(&source.path, error);
+    }
+
+    MediaView {
+        url: media::video_url(),
+        path: source.path,
+        duration_ms: source.duration_ms,
+        width: source.width,
+        height: source.height,
+        fps: source.fps,
+        available: true,
+        error: String::new(),
+    }
+}
+
+/// Указать запись вручную (REQ-00019).
+///
+/// Путь и параметры записи записываются в `meta.json` — ссылка переживает
+/// перезапуск интерфейса. Файл читается `ffprobe`: длительность, разрешение
+/// и частота кадров нужны плееру и таймлайну.
+#[tauri::command]
+pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
+    let out = PathBuf::from(out);
+    let path = PathBuf::from(path);
+    if !path.is_file() {
+        return MediaView::unavailable(
+            &path.display().to_string(),
+            format!("файл не найден: {}", path.display()),
+        );
+    }
+
+    let tools = asisay_video_core::scene::FfmpegTools::from_env();
+    let meta = match tools.probe(&path) {
+        Ok(meta) => meta,
+        Err(error) => {
+            return MediaView::unavailable(
+                &path.display().to_string(),
+                format!("запись не прочитана: {error}"),
+            )
+        }
+    };
+
+    let source = asisay_video_format::SourceMeta {
+        path: path.display().to_string(),
+        duration_ms: (meta.duration * 1000.0).round().max(0.0) as u64,
+        width: meta.width,
+        height: meta.height,
+        fps: meta.fps,
+    };
+    let mut pipeline_meta = pipeline::read_meta(&out);
+    pipeline_meta.source = Some(source.clone());
+    if let Err(error) = pipeline::write_meta(&out, &pipeline_meta) {
+        return MediaView::unavailable(&source.path, error.to_string());
+    }
+
+    if let Err(error) = set_media_source(&app, &path) {
+        return MediaView::unavailable(&source.path, error);
+    }
+
+    MediaView {
+        url: media::video_url(),
+        path: source.path,
+        duration_ms: source.duration_ms,
+        width: source.width,
+        height: source.height,
+        fps: source.fps,
+        available: true,
+        error: String::new(),
+    }
+}
+
+/// Запомнить запись в состоянии приложения — её отдаёт медиапротокол.
+fn set_media_source(app: &AppHandle, path: &Path) -> Result<(), String> {
+    let source = media::MediaSource::new(path.to_path_buf())?;
+    let state = app.state::<AppState>();
+    let mut slot = state.media.lock().map_err(|_| "состояние занято".to_string())?;
+    *slot = Some(source);
+    Ok(())
+}
+
+/// Итог разбивки сцены для интерфейса (REQ-00020).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitResult {
+    /// Первая часть сцены.
+    pub first: SceneView,
+    /// Вторая часть сцены — со своим идентификатором и кадром.
+    pub second: SceneView,
+    /// Сцен в представлении после пересборки.
+    pub scenes: usize,
+    /// Реплик в представлении после пересборки.
+    pub utterances: usize,
+    /// Объём представления после пересборки.
+    pub representation_tokens: usize,
+}
+
+/// Разбить сцену по моменту (REQ-00020).
+///
+/// Момент — в миллисекундах от начала записи. Исходная запись нужна для
+/// кадра новой части: если её нет, операция отклоняется с понятным
+/// сообщением.
+#[tauri::command]
+pub fn split_scene(
+    out: String,
+    scene_id: u32,
+    at_ms: u64,
+    video: Option<String>,
+) -> Result<SplitResult, String> {
+    let out = PathBuf::from(out);
+    let video = resolve_video(&out, video)?;
+    let outcome = asisay_video_core::scene_ops::split_scene(
+        &out,
+        scene_id,
+        at_ms,
+        &video,
+        &RunParams::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    let upscale = frame_upscale(&out);
+    Ok(SplitResult {
+        first: scene_view(&outcome.first, upscale),
+        second: scene_view(&outcome.second, upscale),
+        scenes: outcome.scenes,
+        utterances: outcome.utterances,
+        representation_tokens: outcome.representation_tokens,
+    })
+}
+
+/// Итог слияния сцен для интерфейса (REQ-00020).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeResult {
+    /// Сцена после слияния.
+    pub scene: SceneView,
+    /// Идентификатор снятой сцены — в архив, не переиспользуется.
+    pub archived_id: u32,
+    /// Сцен в представлении после пересборки.
+    pub scenes: usize,
+    /// Реплик в представлении после пересборки.
+    pub utterances: usize,
+    /// Объём представления после пересборки.
+    pub representation_tokens: usize,
+}
+
+/// Слить две соседние по времени сцены (REQ-00020).
+#[tauri::command]
+pub fn merge_scenes(
+    out: String,
+    first_id: u32,
+    second_id: u32,
+) -> Result<MergeResult, String> {
+    let out = PathBuf::from(out);
+    let outcome = asisay_video_core::scene_ops::merge_scenes(
+        &out,
+        first_id,
+        second_id,
+        &RunParams::default(),
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(MergeResult {
+        scene: scene_view(&outcome.scene, frame_upscale(&out)),
+        archived_id: outcome.archived_id,
+        scenes: outcome.scenes,
+        utterances: outcome.utterances,
+        representation_tokens: outcome.representation_tokens,
+    })
+}
+
+/// Выключенная сцена в отчёте (REQ-00021).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutSceneView {
+    /// Идентификатор сцены.
+    pub scene_id: u32,
+    /// Начало сцены.
+    pub t_start: String,
+    /// Конец сцены.
+    pub t_end: String,
+    /// Длительность выключенного отрезка, мс.
+    pub duration_ms: u64,
+    /// Причина пометки.
+    pub reason: String,
+}
+
+/// Отчёт применения выключек для интерфейса (REQ-00021).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutReportView {
+    /// Выключенные сцены.
+    pub scenes: Vec<CutSceneView>,
+    /// Суммарное выключенное время, мс.
+    pub total_ms: u64,
+    /// Сколько кадров не создано или удалено.
+    pub frames_saved: usize,
+    /// Оценка сэкономленных токенов представления.
+    pub tokens_saved: usize,
+    /// Сцены, которые не удалось вернуть в обработку: нужна исходная запись.
+    pub not_restored: Vec<u32>,
+}
+
+/// Пометить сцену «не распознавать» или снять пометку (REQ-00021).
+///
+/// Пометка пишется в `cuts.json` рядом с результатом и сразу применяется:
+/// артефакты выключенной сцены удаляются, join и индекс пересобираются.
+#[tauri::command]
+pub fn set_cut(
+    out: String,
+    scene_id: u32,
+    enabled: bool,
+    reason: Option<String>,
+    video: Option<String>,
+) -> Result<CutReportView, String> {
+    let out = PathBuf::from(out);
+    if enabled {
+        asisay_video_core::cuts::mark_cut(&out, scene_id, reason.as_deref().unwrap_or(""))
+            .map_err(|e| e.to_string())?;
+    } else {
+        asisay_video_core::cuts::unmark_cut(&out, scene_id).map_err(|e| e.to_string())?;
+    }
+
+    let video = resolve_video(&out, video)?;
+    let report =
+        asisay_video_core::cuts::apply_cuts(&out, &RunParams::default(), Some(&video))
+            .map_err(|e| e.to_string())?;
+    Ok(CutReportView {
+        scenes: report
+            .scenes
+            .iter()
+            .map(|scene| CutSceneView {
+                scene_id: scene.scene_id,
+                t_start: scene.t_start.clone(),
+                t_end: scene.t_end.clone(),
+                duration_ms: scene.duration_ms,
+                reason: scene.reason.clone(),
+            })
+            .collect(),
+        total_ms: report.total_ms,
+        frames_saved: report.frames_saved,
+        tokens_saved: report.tokens_saved,
+        not_restored: report.not_restored,
+    })
+}
+
+/// Разметка выключек для интерфейса (REQ-00021).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CutsView {
+    /// Версия формата разметки.
+    pub version: u32,
+    /// Помеченные сцены.
+    pub cuts: Vec<CutSceneView>,
+}
+
+/// Показать разметку выключек (REQ-00021).
+#[tauri::command]
+pub fn list_cuts(out: String) -> CutsView {
+    let out = PathBuf::from(out);
+    let cuts = asisay_video_core::cuts::read_cuts(&out);
+    let scenes = pipeline::read_scenes(&out).unwrap_or_default();
+    CutsView {
+        version: cuts.version,
+        cuts: cuts
+            .cuts
+            .iter()
+            .map(|cut| {
+                let scene = scenes.iter().find(|scene| scene.scene_id == cut.scene_id);
+                CutSceneView {
+                    scene_id: cut.scene_id,
+                    t_start: scene
+                        .map(|scene| scene.t_start.clone())
+                        .unwrap_or_default(),
+                    t_end: scene.map(|scene| scene.t_end.clone()).unwrap_or_default(),
+                    duration_ms: scene
+                        .map(|scene| scene.t_end_ms.saturating_sub(scene.t_start_ms))
+                        .unwrap_or_default(),
+                    reason: cut.reason.clone(),
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Исходная запись: из запроса или из метаданных результата (REQ-00019).
+///
+/// Без записи разбивка отклоняется — кадр новой части брать неоткуда.
+fn resolve_video(out: &Path, video: Option<String>) -> Result<PathBuf, String> {
+    if let Some(video) = video {
+        let path = PathBuf::from(video);
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(format!("файл не найден: {}", path.display()));
+    }
+    let meta = pipeline::read_meta(out);
+    match meta.source {
+        Some(source) => {
+            let path = PathBuf::from(source.path);
+            if path.is_file() {
+                Ok(path)
+            } else {
+                Err(format!("исходная запись не найдена: {}", path.display()))
+            }
+        }
+        None => Err("исходная запись не указана: укажите файл записи".to_string()),
+    }
+}
+
 /// Слои пайплайна — интерфейс показывает их как этапы прогресса.
 #[tauri::command]
 pub fn stages() -> Vec<StageView> {
@@ -640,6 +1017,9 @@ fn scene_view(scene: &asisay_video_format::Scene, upscale: Option<u32>) -> Scene
         scene_id: scene.scene_id,
         t_start: scene.t_start.clone(),
         t_end: scene.t_end.clone(),
+        t_start_ms: scene.t_start_ms,
+        t_end_ms: scene.t_end_ms,
+        disabled: scene.disabled,
         frame: scene.frame.clone(),
         frame_color: scene.frame_color.clone(),
         roi_color: scene.roi.map(|roi| {

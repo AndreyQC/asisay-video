@@ -50,10 +50,23 @@ fn etalon_snapshot_is_present_and_consistent() {
     assert!(!scenes.is_empty(), "в снапшоте есть сцены");
     assert!(!transcript.utterances.is_empty(), "в снапшоте есть реплики");
 
+    let mut previous: Option<u64> = None;
     for scene in &scenes {
-        assert!(scene.scene_id > 0, "у сцены есть номер");
+        // Идентификатор сцены — её начало в миллисекундах (REQ-00020): он
+        // не зависит от позиции в списке и не переиспользуется.
+        assert_eq!(
+            scene.scene_id as u64, scene.t_start_ms,
+            "идентификатор сцены совпадает с её началом"
+        );
         assert!(!scene.t_start.is_empty(), "у сцены есть начало");
         assert!(!scene.t_end.is_empty(), "у сцены есть конец");
+        if let Some(previous) = previous {
+            assert!(
+                scene.t_start_ms > previous,
+                "идентификаторы сцен не повторяются и идут по времени"
+            );
+        }
+        previous = Some(scene.t_start_ms);
     }
     for utterance in &transcript.utterances {
         assert!(!utterance.speaker.is_empty(), "у реплики есть спикер");

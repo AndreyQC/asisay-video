@@ -13,11 +13,12 @@
 //! Каждый слой производный и пересобираемый отдельно; версия пайплайна и
 //! параметры моделей хранятся в метаданных (REQ-00009).
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use asisay_video_format::{PipelineMeta, Scene, Transcript};
+use asisay_video_format::{Cuts, PipelineMeta, Scene, SourceMeta, Transcript};
 
 use crate::agent::config::AgentParams;
 use crate::asr::AsrParams;
@@ -40,6 +41,12 @@ pub struct RunParams {
     pub join: JoinParams,
     /// Параметры агента описаний сцен.
     pub agent: AgentParams,
+    /// Выключенные сцены — «не распознавать» (REQ-00021).
+    ///
+    /// Разметка подаётся на вход прогона: выключенные сцены не проходят
+    /// через распознавание, у них не создаются кадры, OCR и описание, и они
+    /// не попадают в представление и поиск.
+    pub cuts: Cuts,
 }
 
 impl Default for RunParams {
@@ -50,6 +57,7 @@ impl Default for RunParams {
             asr: AsrParams::default(),
             join: JoinParams::default(),
             agent: AgentParams::default(),
+            cuts: Cuts::default(),
         }
     }
 }
@@ -85,6 +93,12 @@ pub fn run_with_progress(
     fs::create_dir_all(out)?;
     fs::create_dir_all(out.join("frames"))?;
 
+    // Ссылка на исходную запись и её параметры сохраняются в метаданных
+    // (REQ-00019): без неё UI не знает, что играть, а ручная разбивка сцен
+    // (REQ-00020) — откуда взять кадр для новой части. Пересборка слоёв
+    // идёт с пустым путём — тогда ссылка в метаданных не трогается.
+    let source = source_meta(video, tools);
+
     let mut scenes: Vec<Scene> = Vec::new();
     let mut transcript = Transcript::default();
     let mut detect_stats: Option<(u64, u64, u64)> = None;
@@ -93,9 +107,10 @@ pub fn run_with_progress(
     let mut index_built = false;
     // Итог слоя описаний: пишется в метаданные (REQ-00009, REQ-00014).
     let mut desc_stats: Option<crate::agent::desc::DescStats> = None;
-    // Номера опорных кадров: из слоя детекта или из метаданных прошлого
-    // прогона — слой кадров должен пересобираться отдельно (REQ-00009).
-    let mut reference_indices: Vec<u64> = Vec::new();
+    // Опорные кадры сцен: идентификатор сцены → номер кадра в записи.
+    // Привязка к идентификатору, а не к позиции: момент кадра сцены не
+    // зависит от числа сцен (REQ-00020).
+    let mut reference_indices: BTreeMap<u32, u64> = BTreeMap::new();
 
     for stage in stages {
         report(sink, Progress::started(*stage, stage.title()));
@@ -107,8 +122,16 @@ pub fn run_with_progress(
                     result.frames_above_threshold,
                     result.scroll_candidates,
                 ));
-                reference_indices = result.reference_indices.clone();
+                // Опорный кадр сцены привязывается к её идентификатору
+                // (REQ-00020): позиция сцены после разбивки меняется, а
+                // момент кадра — нет.
+                for (scene, index) in result.scenes.iter().zip(result.reference_indices.iter()) {
+                    reference_indices.insert(scene.scene_id, *index);
+                }
                 scenes = result.scenes;
+                // Выключенные сцены помечаются сразу после детекта: кадры,
+                // OCR, описание и реплики для них не создаются (REQ-00021).
+                crate::cuts::mark_scenes(&mut scenes, &params.cuts);
                 write_scenes(out, &scenes)?;
             }
             Stage::FramesAndOcr => {
@@ -128,32 +151,54 @@ pub fn run_with_progress(
                     scenes = read_scenes(out)?;
                 }
                 let meta = tools.probe(video)?;
-                crate::frame::extract::extract_scene_frames(
-                    video,
-                    &reference_indices,
-                    meta.fps,
-                    meta.width,
-                    meta.height,
-                    &out.join("frames"),
-                    tools,
-                    &params.frame,
-                )?;
+                // Кадр снимается для каждой сцены с известным опорным кадром;
+                // имя файла — по идентификатору сцены (REQ-00020).
+                let targets: Vec<(usize, u32, u64)> = scenes
+                    .iter()
+                    .enumerate()
+                    // Выключенная сцена: кадр и OCR не создаются (REQ-00021).
+                    .filter(|(_, scene)| !scene.disabled)
+                    .filter_map(|(position, scene)| {
+                        reference_indices
+                            .get(&scene.scene_id)
+                            .map(|index| (position, scene.scene_id, *index))
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    // Все сцены выключены: кадров для них не создаётся
+                    // (REQ-00021) — это не ошибка слоя.
+                    report(sink, Progress::step(Stage::FramesAndOcr, 0, 0, "кадры не нужны"));
+                } else {
+                    let ids: Vec<u32> = targets.iter().map(|(_, id, _)| *id).collect();
+                    let indices: Vec<u64> = targets.iter().map(|(_, _, index)| *index).collect();
+                    crate::frame::extract::extract_scene_frames(
+                        video,
+                        &ids,
+                        &indices,
+                        meta.fps,
+                        meta.width,
+                        meta.height,
+                        &out.join("frames"),
+                        tools,
+                        &params.frame,
+                    )?;
 
-                // OCR — локально, на моделях из конфигурации.
-                let models = crate::frame::ocr::ensure_models(&crate::frame::ocr::models_dir())?;
-                let engine = models.engine()?;
-                let mut results = recognize_all(
-                    &engine,
-                    &out.join("frames"),
-                    scenes.len(),
-                    sink,
-                )?;
-                for (scene, blocks) in scenes.iter_mut().zip(results.drain(..)) {
-                    scene.ocr_text = crate::frame::ocr::blocks_to_text(&blocks);
-                    // Блоки с геометрией сохраняются: по ним выделенный
-                    // фрагмент сопоставляется с уже распознанным текстом
-                    // (REQ-00015).
-                    scene.ocr_blocks = blocks;
+                    // OCR — локально, на моделях из конфигурации.
+                    let models = crate::frame::ocr::ensure_models(&crate::frame::ocr::models_dir())?;
+                    let engine = models.engine()?;
+                    let frames: Vec<(usize, String)> = targets
+                        .iter()
+                        .map(|(position, _, _)| (*position, scenes[*position].frame.clone()))
+                        .collect();
+                    let mut results = recognize_all(&engine, &out.join("frames"), &frames, sink)?;
+                    for (position, blocks) in results.drain(..) {
+                        let scene = &mut scenes[position];
+                        scene.ocr_text = crate::frame::ocr::blocks_to_text(&blocks);
+                        // Блоки с геометрией сохраняются: по ним выделенный
+                        // фрагмент сопоставляется с уже распознанным текстом
+                        // (REQ-00015).
+                        scene.ocr_blocks = blocks;
+                    }
                 }
                 write_scenes(out, &scenes)?;
             }
@@ -161,7 +206,14 @@ pub fn run_with_progress(
                 // Транскрипт генерируется пайплайном: декод аудио, VAD,
                 // распознавание и диаризация — один прогон (REQ-00006,
                 // REQ-00010).
-                transcript = crate::asr::transcribe(video, &params.asr, tools, sink)?;
+                if scenes.is_empty() && out.join("scenes.jsonl").exists() {
+                    scenes = read_scenes(out)?;
+                }
+                // Куски речи внутри выключенных сцен не распознаются
+                // (REQ-00021) — это и есть основная экономия времени.
+                let intervals = crate::cuts::cut_intervals(&scenes);
+                transcript =
+                    crate::asr::transcribe_with_cuts(video, &params.asr, tools, sink, &intervals)?;
                 write_transcript(out, &transcript)?;
             }
             Stage::Join => {
@@ -256,6 +308,7 @@ pub fn run_with_progress(
             index_built,
             desc_stats.as_ref(),
             &reference_indices,
+            source.as_ref(),
         )?;
     }
 
@@ -277,11 +330,14 @@ fn report(sink: Option<&ProgressSink>, progress: Progress) {
     }
 }
 
-/// Распознать текст на всех кадрах сцен — параллельно по кадрам.
+/// Распознать текст на кадрах сцен — параллельно по кадрам.
 ///
 /// Кадры независимы, а движок внутри распознаёт блоки сам (пул сессий
 /// ONNX Runtime), поэтому параллелизм по кадрам и по блокам не смешивается:
 /// каждый кадр обрабатывается целиком в своём потоке.
+///
+/// `frames` — пары «позиция сцены, путь к кадру»: кадр берётся по ссылке
+/// сцены, поэтому имя файла не важно (REQ-00020).
 ///
 /// Возвращаются блоки с геометрией, а не готовый текст: текст склеивается
 /// из них на месте, а геометрия нужна для сопоставления с выделенным
@@ -289,17 +345,17 @@ fn report(sink: Option<&ProgressSink>, progress: Progress) {
 fn recognize_all(
     engine: &paddleocr_rs_onnx::OcrEngine,
     frames_dir: &Path,
-    count: usize,
+    frames: &[(usize, String)],
     sink: Option<&ProgressSink>,
-) -> Result<Vec<Vec<crate::frame::ocr::TextBlock>>, PipelineError> {
+) -> Result<Vec<(usize, Vec<crate::frame::ocr::TextBlock>)>, PipelineError> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
-    let results: Mutex<Vec<Option<Vec<crate::frame::ocr::TextBlock>>>> =
-        Mutex::new((0..count).map(|_| None).collect());
+    let results: Mutex<Vec<Option<(usize, Vec<crate::frame::ocr::TextBlock>)>>> =
+        Mutex::new((0..frames.len()).map(|_| None).collect());
     let errors: Mutex<Vec<PipelineError>> = Mutex::new(Vec::new());
     let next = AtomicUsize::new(0);
-    let threads = crate::frame::extract::thread_count(count);
+    let threads = crate::frame::extract::thread_count(frames.len());
     // Счётчик готовых кадров — по нему UI показывает ход OCR.
     let done = AtomicUsize::new(0);
 
@@ -308,20 +364,22 @@ fn recognize_all(
             scope.spawn(|| {
                 loop {
                     let position = next.fetch_add(1, Ordering::Relaxed);
-                    if position >= count {
+                    if position >= frames.len() {
                         break;
                     }
-                    let path = frames_dir.join(format!("s{:03}.png", position + 1));
+                    let (scene_position, frame) = &frames[position];
+                    let path = frames_dir.join(frame);
                     match crate::frame::ocr::recognize(engine, &path) {
                         Ok(blocks) => {
-                            results.lock().expect("счётчик результатов")[position] = Some(blocks);
+                            results.lock().expect("счётчик результатов")[position] =
+                                Some((*scene_position, blocks));
                             let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                             report(
                                 sink,
                                 Progress::step(
                                     Stage::FramesAndOcr,
                                     finished,
-                                    count,
+                                    frames.len(),
                                     "OCR кадра",
                                 ),
                             );
@@ -342,7 +400,7 @@ fn recognize_all(
         .into_inner()
         .expect("счётчик результатов")
         .into_iter()
-        .map(|blocks| blocks.unwrap_or_default())
+        .map(|item| item.unwrap_or((0, Vec::new())))
         .collect())
 }
 
@@ -358,7 +416,8 @@ fn write_state(
     representation_tokens: Option<usize>,
     index_built: bool,
     desc_stats: Option<&crate::agent::desc::DescStats>,
-    reference_indices: &[u64],
+    reference_indices: &BTreeMap<u32, u64>,
+    source: Option<&SourceMeta>,
 ) -> Result<(), PipelineError> {
     // Метаданные дополняются, а не пересоздаются: пересборка одного слоя
     // (например, join после правки сцен) не должна стирать статистику
@@ -366,7 +425,18 @@ fn write_state(
     // (REQ-00009).
     let mut meta = read_meta(out);
     if meta.pipeline_version.is_empty() {
-        meta = build_meta(&params.detect);
+        // Метаданные дополняются, а не пересоздаются: уже записанные поля
+        // (например, архив снятых идентификаторов сцен) не теряются.
+        let base = build_meta(&params.detect);
+        meta.pipeline_version = base.pipeline_version;
+        for (key, value) in base.params {
+            meta.params.entry(key).or_insert(value);
+        }
+    }
+    // Ссылка на исходную запись (REQ-00019). Пересборка слоёв идёт с пустым
+    // путём — тогда записанная ранее ссылка не затирается.
+    if let Some(source) = source {
+        meta.source = Some(source.clone());
     }
     meta.params
         .insert("detect.frame".into(), format!(
@@ -381,8 +451,9 @@ fn write_state(
             .insert("detect.scroll_candidates".into(), scroll.to_string());
     }
     if !reference_indices.is_empty() {
-        // Номера опорных кадров — по ним слой кадров пересобирается отдельно
-        // (REQ-00009).
+        // Опорные кадры — по идентификатору сцены: слой кадров пересобирается
+        // отдельно, а момент кадра сцены от числа сцен не зависит
+        // (REQ-00009, REQ-00020).
         if let Ok(json) = serde_json::to_string(reference_indices) {
             meta.params
                 .insert("detect.reference_indices".into(), json);
@@ -488,9 +559,37 @@ fn write_state(
     write_meta(out, &meta)
 }
 
+/// Ссылка на исходную запись и её параметры (REQ-00019).
+///
+/// Пустой путь — пересборка слоёв по готовому каталогу: ссылка не читается и
+/// не меняется. Ошибка probe не роняет прогон: слой сцен сам разберётся, а
+/// ссылка просто не запишется.
+fn source_meta(video: &Path, tools: &FfmpegTools) -> Option<SourceMeta> {
+    if video.as_os_str().is_empty() {
+        return None;
+    }
+    match tools.probe(video) {
+        Ok(meta) => Some(SourceMeta {
+            path: video.display().to_string(),
+            duration_ms: (meta.duration * 1000.0).round().max(0.0) as u64,
+            width: meta.width,
+            height: meta.height,
+            fps: meta.fps,
+        }),
+        Err(error) => {
+            eprintln!("asisay-video: метаданные записи не прочитаны: {error}");
+            None
+        }
+    }
+}
+
+/// Ссылка на исходную запись из метаданных результата (REQ-00019).
+pub fn read_source(out: &Path) -> Option<SourceMeta> {
+    read_meta(out).source
+}
+
 /// Метаданные представления: версия пайплайна и параметры слоёв.
-pub fn build_meta(detect: &DetectParams) -> PipelineMeta {
-    let mut meta = PipelineMeta {
+pub fn build_meta(detect: &DetectParams) -> PipelineMeta {    let mut meta = PipelineMeta {
         pipeline_version: crate::PIPELINE_VERSION.to_string(),
         created_at: String::new(),
         ..Default::default()
@@ -542,7 +641,11 @@ pub fn write_scenes(out: &Path, scenes: &[Scene]) -> Result<(), PipelineError> {
     let file = File::create(&path)?;
     let mut writer = BufWriter::new(file);
     for scene in scenes {
-        let line = serde_json::to_string(scene)
+        // Числовые границы приводятся к таймкодам: расхождение строки и
+        // числа невозможно (REQ-00020).
+        let mut scene = scene.clone();
+        scene.normalize_times();
+        let line = serde_json::to_string(&scene)
             .map_err(|e| PipelineError::Io(format!("сериализация сцены: {e}")))?;
         writeln!(writer, "{line}")?;
     }
@@ -559,8 +662,18 @@ pub fn read_scenes(out: &Path) -> Result<Vec<Scene>, PipelineError> {
         if line.trim().is_empty() {
             continue;
         }
-        let scene = serde_json::from_str(line)
+        // Метка порядка байтов (BOM) в начале файла не должна ломать чтение:
+        // файл мог быть перезаписан редактором или скриптом.
+        let line = if n == 0 {
+            line.trim_start_matches('\u{feff}')
+        } else {
+            line
+        };
+        let mut scene: Scene = serde_json::from_str(line)
             .map_err(|e| PipelineError::Io(format!("сцена в строке {}: {e}", n + 1)))?;
+        // Артефакт, записанный до REQ-00020, числовых границ не содержит:
+        // они восстанавливаются из таймкодов.
+        scene.normalize_times();
         scenes.push(scene);
     }
     Ok(scenes)
@@ -582,7 +695,7 @@ pub fn read_transcript(out: &Path) -> Result<Transcript, PipelineError> {
         return Ok(Transcript::default());
     }
     let content = fs::read_to_string(&path)?;
-    serde_json::from_str(&content)
+    serde_json::from_str(asisay_video_format::strip_bom(&content))
         .map_err(|e| PipelineError::Io(format!("разбор транскрипта: {e}")))
 }
 
@@ -602,20 +715,38 @@ pub fn read_meta(out: &Path) -> PipelineMeta {
     let Ok(content) = fs::read_to_string(path) else {
         return PipelineMeta::default();
     };
-    serde_json::from_str(&content).unwrap_or_default()
+    serde_json::from_str(asisay_video_format::strip_bom(&content)).unwrap_or_default()
 }
 
-/// Прочитать номера опорных кадров сцен из метаданных.
+/// Прочитать опорные кадры сцен из метаданных.
 ///
 /// Нужно для пересборки слоя кадров отдельно от детекта (REQ-00009).
-pub fn read_reference_indices(out: &Path) -> Result<Vec<u64>, PipelineError> {
+/// Опорные кадры привязаны к идентификатору сцены (REQ-00020); старый
+/// формат — массив по позиции — читается по позициям сцен.
+pub fn read_reference_indices(out: &Path) -> Result<BTreeMap<u32, u64>, PipelineError> {
     let meta = read_meta(out);
     let Some(raw) = meta.params.get("detect.reference_indices") else {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     };
-    serde_json::from_str(raw).map_err(|e| {
-        PipelineError::Invalid(format!("не разобран список опорных кадров: {e}"))
-    })
+    if let Ok(map) = serde_json::from_str::<BTreeMap<String, u64>>(raw) {
+        return Ok(map
+            .into_iter()
+            .filter_map(|(id, index)| id.parse::<u32>().ok().map(|id| (id, index)))
+            .collect());
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<u64>>(raw) {
+        let scenes = read_scenes(out).unwrap_or_default();
+        let mut map = BTreeMap::new();
+        for (position, index) in list.into_iter().enumerate() {
+            if let Some(scene) = scenes.get(position) {
+                map.insert(scene.scene_id, index);
+            }
+        }
+        return Ok(map);
+    }
+    Err(PipelineError::Invalid(format!(
+        "не разобран список опорных кадров: {raw}"
+    )))
 }
 
 /// Пересобрать производные слои по готовому слою сцен.
@@ -680,7 +811,9 @@ mod tests {
             scene_id: 1,
             t_start: "00:00:00.000".into(),
             t_end: "00:00:10.000".into(),
-            frame: "frames/s001.png".into(),
+            t_start_ms: 0,
+            t_end_ms: 10_000,
+            frame: "frames/s000000001.png".into(),
             ocr_text: String::new(),
             visual_desc: String::new(),
             utterances: Vec::new(),

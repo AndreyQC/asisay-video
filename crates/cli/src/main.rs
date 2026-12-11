@@ -31,6 +31,18 @@ asisay-video — компактное, поисковое представлен
     edit <SCENE>          Править сцену: границы по времени и кадр.
                            Опции: --out <DIR>, --start <ТАЙМКОД>,
                            --end <ТАЙМКОД>, --frame <ПУТЬ>.
+    split <SCENE>         Разбить сцену по моменту: [t_start, t_end) делится
+                           на [t_start, t) и [t, t_end). У второй части свой
+                           идентификатор (начало в мс) и свой кадр из записи.
+                           Опции: --out <DIR>, --at <ТАЙМКОД|МС>,
+                           --video <ПУТЬ> (по умолчанию — из meta.json).
+    merge <SCENE> <SCENE> Слить две соседние по времени сцены (без зазора).
+                           Опции: --out <DIR>.
+    cuts                 Выключенные сцены — «не распознавать»: разметка в
+                           cuts.json рядом с результатом.
+                           Опции: --out <DIR>, --list, --mark <N>,
+                           --unmark <N>, --reason <ТЕКСТ>, --apply,
+                           --video <ПУТЬ>.
     region-ocr            Распознать текст в выделенном фрагменте кадра:
                            локальный OCR кропа, при сомнении — модель.
                            Опции: --out <DIR>, --scene <N>, --roi <x,y,w,h>,
@@ -55,6 +67,10 @@ asisay-video — компактное, поисковое представлен
     --out <DIR>            Каталог результата (по умолчанию ./asisay-video-out).
     --stages <СПИСОК>     Слои пайплайна через запятую: scene, frame, asr,
                            join, index, desc (по умолчанию все).
+    --cuts <ПУТЬ>         Файл выключек (`cuts.json`): выключенные сцены не
+                           проходят через распознавание, у них не создаются
+                           кадры, OCR и описание, и они не попадают в
+                           представление и поиск.
     --asr-prompt <ТЕРМИНЫ> Термины домена для распознавания: XLSX|CSV|PicOS.
                            Нормализуют написание сокращений в тексте.
     --asr-model <ИМЯ>      Модель распознавания (по умолчанию large-v3-turbo).
@@ -109,13 +125,24 @@ asisay-video — компактное, поисковое представлен
     <DIR>/frames_color/    Цветные кадры — по требованию, командой frame-color.
     <DIR>/index.db         Полнотекстовый индекс (SQLite FTS5).
     <DIR>/representation.md Компактное представление записи (сцена → реплики).
-    <DIR>/meta.json        Версия пайплайна и параметры слоёв.
+    <DIR>/meta.json        Версия пайплайна, параметры слоёв, ссылка на запись.
+    <DIR>/cuts.json        Выключенные сцены — разметка «не распознавать».
+
+ИДЕНТИФИКАТОР СЦЕНЫ:
+    Идентификатор сцены — начало сцены в миллисекундах от начала записи.
+    Он постоянен: не зависит от позиции в списке, не меняется при правке
+    границ, разбивке и слиянии и не переиспользуется после слияния.
 
 ПРИМЕРЫ:
     asisay-video run meeting.mp4 --out ./out
     asisay-video run meeting.mp4 --out ./out --stages scene
+    asisay-video run meeting.mp4 --out ./out --cuts ./out/cuts.json
     asisay-video search \"XLSX\" --out ./out
     asisay-video edit 12 --out ./out --start 00:12:00.000 --end 00:12:30.000
+    asisay-video split 1360000 --at 00:22:40.000 --out ./out
+    asisay-video merge 1360000 1440000 --out ./out
+    asisay-video cuts --out ./out --mark 1360000 --reason \"пауза\"
+    asisay-video cuts --out ./out --apply
     asisay-video region-ocr --scene 12 --roi 240,80,520,140 --out ./out
     asisay-video region-ocr --scene 12 --rollback --out ./out
     asisay-video desc --out ./out --config ./asisay-video.yaml
@@ -173,6 +200,9 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "run" => cmd_run(&args[1..]).map_err(CliError::from),
         "search" => cmd_search(&args[1..]).map_err(CliError::from),
         "edit" => cmd_edit(&args[1..]).map_err(CliError::from),
+        "split" => cmd_split(&args[1..]).map_err(CliError::from),
+        "merge" => cmd_merge(&args[1..]).map_err(CliError::from),
+        "cuts" => cmd_cuts(&args[1..]).map_err(CliError::from),
         "region-ocr" => cmd_region_ocr(&args[1..]).map_err(CliError::from),
         "desc" => cmd_desc(&args[1..]).map_err(CliError::from),
         "frame-color" => cmd_frame_color(&args[1..]).map_err(CliError::from),
@@ -205,6 +235,17 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
                     .get(i)
                     .ok_or_else(|| "--stages требует значения".to_string())?;
                 stages = Some(parse_stages(value)?);
+            }
+            "--cuts" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--cuts требует значения".to_string())?;
+                // Файл выключек подаётся на вход прогона: выключенные сцены
+                // не проходят через распознавание (REQ-00021).
+                let path = PathBuf::from(value);
+                params.cuts = asisay_video_core::cuts::read_cuts_file(&path)
+                    .map_err(|e| e.to_string())?;
             }
             "--asr-prompt" => {
                 i += 1;
@@ -514,6 +555,341 @@ fn cmd_edit(args: &[String]) -> Result<(), String> {
         "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
         outcome.scenes, outcome.utterances, outcome.representation_tokens
     );
+    Ok(())
+}
+
+/// `split <SCENE> --at <МОМЕНТ> [--out DIR] [--video ПУТЬ]`
+///
+/// Разбить сцену по моменту: `[t_start, t_end)` делится на `[t_start, t)`
+/// и `[t, t_end)` (REQ-00020). Вторая часть получает собственный
+/// идентификатор — начало в миллисекундах — и свой кадр из исходной записи.
+///
+/// Момент задаётся таймкодом (`00:22:40.000`) или миллисекундами (`1360000`).
+/// Исходная запись берётся из метаданных результата (`meta.json`), если
+/// путь не задан явно: без неё разбивка отклоняется — кадр новой части
+/// брать неоткуда.
+fn cmd_split(args: &[String]) -> Result<(), String> {
+    let mut scene: Option<u32> = None;
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut at: Option<String> = None;
+    let mut video: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--at" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--at требует значения".to_string())?;
+                at = Some(value.clone());
+            }
+            "--video" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--video требует значения".to_string())?;
+                video = Some(PathBuf::from(value));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                if scene.is_some() {
+                    return Err(format!("лишний аргумент: {other}"));
+                }
+                scene = Some(
+                    other
+                        .parse()
+                        .map_err(|_| format!("split: номер сцены не число: {other}"))?,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    let scene = scene.ok_or_else(|| "split требует номер сцены".to_string())?;
+    let at = at.ok_or_else(|| "split требует --at <МОМЕНТ>".to_string())?;
+    let at_ms = parse_moment(&at)?;
+
+    // Исходная запись: из метаданных результата, если не задана явно.
+    let video = match video {
+        Some(video) => video,
+        None => {
+            let meta = asisay_video_core::pipeline::read_meta(&out);
+            meta.source
+                .map(|source| PathBuf::from(source.path))
+                .ok_or_else(|| {
+                    "исходная запись не указана: передай --video <ПУТЬ>".to_string()
+                })?
+        }
+    };
+
+    let outcome = asisay_video_core::scene_ops::split_scene(
+        &out,
+        scene,
+        at_ms,
+        &video,
+        &asisay_video_core::pipeline::RunParams::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "сцена {} → {}: {} — {}",
+        outcome.first.scene_id, outcome.second.scene_id, outcome.first.t_start, outcome.first.t_end
+    );
+    println!(
+        "новая сцена {}: {} — {}, кадр {}",
+        outcome.second.scene_id, outcome.second.t_start, outcome.second.t_end, outcome.second.frame
+    );
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        outcome.scenes, outcome.utterances, outcome.representation_tokens
+    );
+    Ok(())
+}
+
+/// `merge <SCENE> <SCENE2> [--out DIR]`
+///
+/// Слить две соседние по времени сцены (REQ-00020). Слияние только без
+/// зазора: иначе операция отклоняется с понятным сообщением.
+fn cmd_merge(args: &[String]) -> Result<(), String> {
+    let mut scenes: Vec<u32> = Vec::new();
+    let mut out = PathBuf::from("asisay-video-out");
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                scenes.push(
+                    other
+                        .parse()
+                        .map_err(|_| format!("merge: номер сцены не число: {other}"))?,
+                );
+            }
+        }
+        i += 1;
+    }
+
+    if scenes.len() != 2 {
+        return Err("merge требует два номера сцен".to_string());
+    }
+
+    let outcome = asisay_video_core::scene_ops::merge_scenes(
+        &out,
+        scenes[0],
+        scenes[1],
+        &asisay_video_core::pipeline::RunParams::default(),
+    )
+    .map_err(|e| e.to_string())?;
+
+    println!(
+        "сцена {}: {} — {}, кадр {}",
+        outcome.scene.scene_id,
+        outcome.scene.t_start,
+        outcome.scene.t_end,
+        outcome.scene.frame
+    );
+    println!(
+        "идентификатор {} ушёл в архив и не переиспользуется",
+        outcome.archived_id
+    );
+    println!(
+        "пересобрано: {} сцен, {} реплик, представление ~{} токенов",
+        outcome.scenes, outcome.utterances, outcome.representation_tokens
+    );
+    Ok(())
+}
+
+/// Разобрать момент разбивки: таймкод `ЧЧ:ММ:СС.мс` или миллисекунды.
+fn parse_moment(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed.contains(':') {
+        return asisay_video_format::parse_timecode_ms(trimmed)
+            .map_err(|e| format!("--at: неверный таймкод: {e}"));
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| format!("--at: ожидается таймкод или миллисекунды: {value}"))
+}
+
+/// `cuts --out DIR [--list] [--mark N] [--unmark N] [--reason ТЕКСТ]
+///       [--apply] [--video ПУТЬ]`
+///
+/// Выключенные сцены — «не распознавать» (REQ-00021). Разметка лежит в
+/// `cuts.json` рядом с результатом.
+///
+/// - `--list` — показать разметку (по умолчанию);
+/// - `--mark N [--reason ТЕКСТ]` — пометить сцену;
+/// - `--unmark N` — снять пометку;
+/// - `--apply [--video ПУТЬ]` — применить разметку к готовому каталогу:
+///   артефакты выключенных сцен удаляются, join и индекс пересобираются,
+///   повторный ASR не выполняется.
+///
+/// Пометки удобно ставить заранее и подавать на вход прогона:
+/// `asisay-video run video.mp4 --out ./out --cuts ./out/cuts.json` — тогда
+/// выключенные сцены не проходят через распознавание.
+fn cmd_cuts(args: &[String]) -> Result<(), String> {
+    let mut out = PathBuf::from("asisay-video-out");
+    let mut video: Option<PathBuf> = None;
+    let mut mark: Option<u32> = None;
+    let mut unmark: Option<u32> = None;
+    let mut reason = String::new();
+    let mut apply = false;
+    let mut list = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--out требует значения".to_string())?;
+                out = PathBuf::from(value);
+            }
+            "--video" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--video требует значения".to_string())?;
+                video = Some(PathBuf::from(value));
+            }
+            "--mark" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--mark требует значения".to_string())?;
+                mark = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--mark: номер сцены не число: {value}"))?,
+                );
+            }
+            "--unmark" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--unmark требует значения".to_string())?;
+                unmark = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--unmark: номер сцены не число: {value}"))?,
+                );
+            }
+            "--reason" => {
+                i += 1;
+                let value = args
+                    .get(i)
+                    .ok_or_else(|| "--reason требует значения".to_string())?;
+                reason = value.clone();
+            }
+            "--apply" => apply = true,
+            "--list" => list = true,
+            other if other.starts_with('-') => {
+                return Err(format!("неизвестная опция: {other}"));
+            }
+            other => {
+                return Err(format!("лишний аргумент: {other}"));
+            }
+        }
+        i += 1;
+    }
+
+    if let Some(scene_id) = mark {
+        asisay_video_core::cuts::mark_cut(&out, scene_id, &reason).map_err(|e| e.to_string())?;
+        println!("сцена {scene_id} помечена: не распознавать");
+        if !reason.is_empty() {
+            println!("причина: {reason}");
+        }
+    }
+
+    if let Some(scene_id) = unmark {
+        let removed =
+            asisay_video_core::cuts::unmark_cut(&out, scene_id).map_err(|e| e.to_string())?;
+        if removed {
+            println!("сцена {scene_id}: пометка снята");
+        } else {
+            println!("сцена {scene_id}: пометки не было");
+        }
+    }
+
+    if apply {
+        let params = asisay_video_core::pipeline::RunParams::default();
+        let report = asisay_video_core::cuts::apply_cuts(&out, &params, video.as_deref())
+            .map_err(|e| e.to_string())?;
+        println!("выключено сцен: {}", report.scenes.len());
+        for scene in &report.scenes {
+            println!(
+                "  сцена {} · {} — {} · {} мс{}",
+                scene.scene_id,
+                scene.t_start,
+                scene.t_end,
+                scene.duration_ms,
+                if scene.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", scene.reason)
+                }
+            );
+        }
+        println!(
+            "выключено времени: {} мс; сэкономлено кадров: {}; токенов представления: ~{}",
+            report.total_ms, report.frames_saved, report.tokens_saved
+        );
+        if !report.not_restored.is_empty() {
+            println!(
+                "не восстановлены (нужна исходная запись): {:?}",
+                report.not_restored
+            );
+        }
+        println!(
+            "декод видео для детекта сцен не экономится — он проходит по всей записи"
+        );
+        return Ok(());
+    }
+
+    if mark.is_some() || unmark.is_some() {
+        // Пометка поставлена или снята — показываем итог.
+        list = true;
+    }
+
+    if list {
+        let cuts = asisay_video_core::cuts::read_cuts(&out);
+        println!(
+            "выключки: {} (версия {})",
+            cuts.cuts.len(),
+            cuts.version
+        );
+        for cut in &cuts.cuts {
+            println!(
+                "  сцена {}{}",
+                cut.scene_id,
+                if cut.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", cut.reason)
+                }
+            );
+        }
+    }
     Ok(())
 }
 

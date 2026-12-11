@@ -190,6 +190,10 @@ fn describe_all(
     };
 
     for (index, scene) in scenes.iter_mut().enumerate() {
+        // Выключенная сцена описания не запрашивает (REQ-00021).
+        if scene.disabled {
+            continue;
+        }
         // Продолжение после сбоя: уже описанные сцены не трогаются.
         if prepared.only_missing && !scene.visual_desc.trim().is_empty() {
             continue;
