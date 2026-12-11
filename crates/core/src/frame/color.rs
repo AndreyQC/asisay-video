@@ -19,6 +19,7 @@
 //! кадр — в натуральном разрешении источника. Фактор апскейла берётся из
 //! `meta.json` (`frame.upscale`), а не зашивается в код.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -96,12 +97,13 @@ impl Default for ColorParams {
     }
 }
 
-/// Имя файла цветного кадра: `sNNN.color.png` / `sNNN.color.jpg`.
+/// Имя файла цветного кадра: `sNNNNNNNNN.color.png` / `sNNNNNNNNN.color.jpg`.
 ///
-/// `position` — номер сцены в представлении, начиная с нуля: имя совпадает
-/// с именем серого кадра той же сцены (`frames/sNNN.png`).
-pub fn file_name(position: usize, format: ColorFormat) -> String {
-    format!("s{:03}.color.{}", position + 1, format.extension())
+/// `scene_id` — идентификатор сцены: имя привязано к нему, а не к позиции в
+/// представлении, поэтому после разбивки имена не переименовываются
+/// (REQ-00020).
+pub fn file_name(scene_id: u32, format: ColorFormat) -> String {
+    format!("s{scene_id:09}.color.{}", format.extension())
 }
 
 /// Кадр из видео в PNG: натуральное разрешение, без апскейла и бинаризации.
@@ -245,11 +247,24 @@ pub fn map_roi_to_frame(roi: &Roi, upscale: u32) -> Roi {
 /// Слой кадров берёт кадр по опорному кадру сцены (`index / fps`), поэтому
 /// цветной кадр берётся по тому же времени — иначе он показывал бы другой
 /// момент записи. Опорные кадры лежат в метаданных
-/// (`detect.reference_indices`); если их нет, берётся начало сцены.
-pub fn scene_time(position: usize, fps: f64, scene: &Scene, meta: &PipelineMeta) -> f64 {
+/// (`detect.reference_indices`) и привязаны к идентификатору сцены
+/// (REQ-00020); старый формат — массив по позиции — читается по позиции.
+pub fn scene_time(
+    position: usize,
+    scene_id: u32,
+    fps: f64,
+    scene: &Scene,
+    meta: &PipelineMeta,
+) -> f64 {
     if let Some(raw) = meta.params.get("detect.reference_indices") {
-        if let Ok(indices) = serde_json::from_str::<Vec<u64>>(raw) {
-            if let Some(index) = indices.get(position) {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, u64>>(raw) {
+            if let Some(index) = map.get(&scene_id.to_string()) {
+                if fps > 0.0 {
+                    return *index as f64 / fps;
+                }
+            }
+        } else if let Ok(list) = serde_json::from_str::<Vec<u64>>(raw) {
+            if let Some(index) = list.get(position) {
                 if fps > 0.0 {
                     return *index as f64 / fps;
                 }
@@ -330,7 +345,10 @@ pub fn color_frames(
 
     let times: Vec<f64> = positions
         .iter()
-        .map(|position| scene_time(*position, video_meta.fps, &scenes[*position], &meta))
+        .map(|position| {
+            let scene = &scenes[*position];
+            scene_time(*position, scene.scene_id, video_meta.fps, scene, &meta)
+        })
         .collect();
 
     // Кадры снимаются параллельно: декод кадра — работа ffmpeg, она ждёт
@@ -349,7 +367,7 @@ pub fn color_frames(
                         break;
                     }
                     let position = positions[item];
-                    let path = dir.join(file_name(position, params.format));
+                    let path = dir.join(file_name(scenes[position].scene_id, params.format));
                     match write_color_frame(tools, video, times[item], &path, params) {
                         Ok(()) => written.lock().expect("счётчик путей").push((item, path)),
                         // Ошибка одного кадра не должна блокировать остальные.
@@ -368,7 +386,10 @@ pub fn color_frames(
     // цветной кадр.
     let mut outcomes = Vec::with_capacity(positions.len());
     for position in &positions {
-        let relative = format!("{FRAMES_COLOR_DIR}/{}", file_name(*position, params.format));
+        let relative = format!(
+            "{FRAMES_COLOR_DIR}/{}",
+            file_name(scenes[*position].scene_id, params.format)
+        );
         scenes[*position].frame_color = Some(relative.clone());
         let roi = scenes[*position].roi;
         outcomes.push(ColorFrameOutcome {
@@ -401,10 +422,11 @@ mod tests {
 
     #[test]
     fn file_name_follows_the_chosen_format() {
-        assert_eq!(file_name(0, ColorFormat::Png), "s001.color.png");
-        assert_eq!(file_name(0, ColorFormat::Jpeg), "s001.color.jpg");
-        assert_eq!(file_name(41, ColorFormat::Png), "s042.color.png");
-        assert_eq!(file_name(41, ColorFormat::Jpeg), "s042.color.jpg");
+        // Имя привязано к идентификатору сцены (REQ-00020).
+        assert_eq!(file_name(0, ColorFormat::Png), "s000000000.color.png");
+        assert_eq!(file_name(0, ColorFormat::Jpeg), "s000000000.color.jpg");
+        assert_eq!(file_name(42, ColorFormat::Png), "s000000042.color.png");
+        assert_eq!(file_name(1360000, ColorFormat::Jpeg), "s001360000.color.jpg");
     }
 
     #[test]
@@ -453,13 +475,14 @@ mod tests {
     #[test]
     fn scene_time_uses_the_reference_index_from_meta() {
         let mut meta = meta_with_upscale("3");
+        // Опорные кадры привязаны к идентификатору сцены (REQ-00020).
         meta.params
-            .insert("detect.reference_indices".into(), "[90, 120]".into());
+            .insert("detect.reference_indices".into(), "{\"1\":90,\"2\":120}".into());
         let scene = Scene {
-            scene_id: 1,
+            scene_id: 2,
             t_start: "00:00:10.000".into(),
             t_end: "00:00:20.000".into(),
-            frame: "frames/s001.png".into(),
+            frame: "frames/s000000002.png".into(),
             ocr_text: String::new(),
             visual_desc: String::new(),
             utterances: Vec::new(),
@@ -468,9 +491,11 @@ mod tests {
             ..Default::default()
         };
         // Опорный кадр 120 при 10 fps — 12 секунд, а не начало сцены (10 с).
-        assert!((scene_time(1, 10.0, &scene, &meta) - 12.0).abs() < 1e-9);
+        assert!((scene_time(1, 2, 10.0, &scene, &meta) - 12.0).abs() < 1e-9);
         // Без опорных кадров берётся начало сцены.
-        assert!((scene_time(1, 10.0, &scene, &meta_with_upscale("3")) - 10.0).abs() < 1e-9);
+        assert!(
+            (scene_time(1, 2, 10.0, &scene, &meta_with_upscale("3")) - 10.0).abs() < 1e-9
+        );
     }
 
     #[test]

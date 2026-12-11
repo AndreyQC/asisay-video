@@ -3,7 +3,9 @@ resolver = "2"
 members = ["crates/core", "crates/format", "crates/cli", "src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+# 0.2.0 — идентификация сцен в миллисекундах и ссылка на запись в meta.json
+# (REQ-00019, REQ-00020): формат артефактов изменился.
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 # OCR-движок требует Rust 1.92 (paddleocr_rs_onnx → ort 2.0).

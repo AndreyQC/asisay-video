@@ -14,7 +14,7 @@ pub mod morph;
 
 use std::path::Path;
 
-use asisay_video_format::{format_timecode, Scene};
+use asisay_video_format::{format_timecode, frame_rel_path, Scene};
 
 use crate::PipelineError;
 
@@ -192,20 +192,32 @@ pub fn detect_with_tools(
     let scenes = boundaries
         .iter()
         .enumerate()
-        .map(|(i, b)| Scene {
-            scene_id: b.index,
-            t_start: format_timecode(b.t_start),
-            t_end: format_timecode(b.t_end),
-            frame: format!("frames/s{:03}.png", b.index),
-            ocr_text: String::new(),
-            visual_desc: String::new(),
-            utterances: Vec::new(),
-            motion: "static".to_string(),
-            hash: scene_frames
-                .get(i)
-                .map(|f| frame_hash(f))
-                .unwrap_or_else(|| "0".to_string()),
-            ..Default::default()
+        .map(|(i, b)| {
+            // Идентификатор сцены — начало сцены в миллисекундах от начала
+            // записи (REQ-00020). Он постоянен: не зависит от позиции в
+            // списке, не переименовывается при разбивке и слиянии.
+            let t_start_ms = (b.t_start * 1000.0).round().max(0.0) as u64;
+            let t_end_ms = (b.t_end * 1000.0).round().max(0.0) as u64;
+            let scene_id = t_start_ms.min(u32::MAX as u64) as u32;
+            Scene {
+                scene_id,
+                t_start: format_timecode(b.t_start),
+                t_end: format_timecode(b.t_end),
+                t_start_ms,
+                t_end_ms,
+                // Имя кадра привязано к идентификатору, а не к позиции:
+                // после разбивки имена существующих кадров не меняются.
+                frame: frame_rel_path(scene_id),
+                ocr_text: String::new(),
+                visual_desc: String::new(),
+                utterances: Vec::new(),
+                motion: "static".to_string(),
+                hash: scene_frames
+                    .get(i)
+                    .map(|f| frame_hash(f))
+                    .unwrap_or_else(|| "0".to_string()),
+                ..Default::default()
+            }
         })
         .collect();
 

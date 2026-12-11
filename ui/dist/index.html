@@ -19,6 +19,62 @@
     </header>
 
     <main class="layout">
+      <section class="panel player-panel">
+        <h2>Запись <span id="media-meta" class="count"></span></h2>
+        <div class="player-row">
+          <video id="player" class="player" controls preload="metadata" playsinline></video>
+          <div class="player-side">
+            <div id="media-error" class="edit-error" hidden></div>
+            <div class="row">
+              <button id="media-pick" class="ghost" type="button">Указать запись…</button>
+              <button id="media-reload" class="ghost" type="button">Переподключить</button>
+            </div>
+            <div class="field">
+              <label for="player-moment">Момент (ЧЧ:ММ:СС.мс)</label>
+              <div class="row">
+                <input id="player-moment" type="text" placeholder="00:12:34.500" spellcheck="false" />
+                <button id="player-go" type="button">Смотреть</button>
+              </div>
+            </div>
+            <div class="row">
+              <button id="player-prev" class="ghost" type="button">⟨ Сцена</button>
+              <button id="player-next" class="ghost" type="button">Сцена ⟩</button>
+              <input id="player-volume" class="volume" type="range" min="0" max="1" step="0.05" value="1" aria-label="Громкость" />
+              <button id="player-mute" class="ghost" type="button">Звук: вкл</button>
+            </div>
+            <div id="player-time" class="roi-meta"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel timeline-panel">
+        <h2>Таймлайн <span id="timeline-meta" class="count"></span></h2>
+        <div class="timeline-toolbar">
+          <div class="row">
+            <label for="timeline-zoom">Масштаб</label>
+            <input id="timeline-zoom" class="volume" type="range" min="1" max="40" step="1" value="1" />
+            <span id="timeline-scale" class="roi-meta"></span>
+          </div>
+          <div class="row">
+            <button id="timeline-fit" class="ghost" type="button">Вся запись</button>
+            <button id="timeline-play" class="ghost" type="button">Играть с курсора</button>
+          </div>
+        </div>
+        <div class="timeline-scroll" id="timeline-scroll">
+          <div class="timeline" id="timeline">
+            <div class="timeline-blocks" id="timeline-blocks"></div>
+            <div class="timeline-ticks" id="timeline-ticks"></div>
+            <div class="timeline-cursor" id="timeline-cursor">
+              <span id="timeline-cursor-label"></span>
+            </div>
+          </div>
+        </div>
+        <p class="hint">
+          Щелчок по блоку открывает сцену, двойной — играет с этого момента.
+          Кадры сцен заранее не грузятся.
+        </p>
+      </section>
+
       <section class="panel run-panel">
         <h2>Обработка записи</h2>
 

@@ -66,6 +66,10 @@ pub fn build_index(
             )
             .map_err(sql_error)?;
         for scene in &scenes {
+            // Выключенная сцена в поиск не попадает (REQ-00021).
+            if scene.disabled {
+                continue;
+            }
             // Эффективный текст: машинные блоки, перекрытые ручным
             // распознаванием, заменены ручным текстом (REQ-00015).
             let ocr_text = crate::region::effective_text(scene);
