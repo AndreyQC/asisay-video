@@ -187,6 +187,20 @@ fn default_threads() -> i32 {
         .unwrap_or(4)
 }
 
+/// Кусок речи внутри выключенной сцены не распознаётся (REQ-00021).
+///
+/// Отрезок отбрасывается до Whisper — это самая дешёвая точка отсечения и
+/// главная экономия времени. Кусок относится к сцене, в которой он
+/// начался: кусок, перешагнувший границу, остаётся целиком.
+fn in_cut(chunk: &vad::SpeechChunk, cuts: &[(u64, u64)]) -> bool {
+    if cuts.is_empty() {
+        return false;
+    }
+    let start_ms = (chunk.start as u64 * 1000) / SAMPLE_RATE as u64;
+    cuts.iter()
+        .any(|(from, to)| start_ms >= *from && start_ms < *to)
+}
+
 /// Термин домена: каноническое написание и варианты.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Term {
@@ -337,9 +351,23 @@ pub fn transcribe(
     tools: &FfmpegTools,
     sink: Option<&crate::progress::ProgressSink>,
 ) -> Result<Transcript, PipelineError> {
+    transcribe_with_cuts(video, params, tools, sink, &[])
+}
+
+/// Распознавание речи с выключенными сценами (REQ-00021).
+///
+/// `cuts` — интервалы выключенных сцен в миллисекундах: куски речи внутри
+/// них не распознаются. Это и есть основная экономия времени прогона.
+pub fn transcribe_with_cuts(
+    video: &Path,
+    params: &AsrParams,
+    tools: &FfmpegTools,
+    sink: Option<&crate::progress::ProgressSink>,
+    cuts: &[(u64, u64)],
+) -> Result<Transcript, PipelineError> {
     let models = models::ensure_models(&params.models_dir)?;
     let samples = audio::decode(video, tools)?;
-    transcribe_samples(&samples, params, &models, sink)
+    transcribe_samples_with_cuts(&samples, params, &models, sink, cuts)
 }
 
 /// Распознавание по готовому аудио — тот же путь, что и у видеозаписи.
@@ -352,7 +380,21 @@ pub fn transcribe_samples(
     models: &models::AsrModels,
     sink: Option<&crate::progress::ProgressSink>,
 ) -> Result<Transcript, PipelineError> {
-    let chunks = vad::segments(samples, params, &models.vad)?;
+    transcribe_samples_with_cuts(samples, params, models, sink, &[])
+}
+
+/// Распознавание по готовому аудио с выключенными сценами (REQ-00021).
+pub fn transcribe_samples_with_cuts(
+    samples: &[f32],
+    params: &AsrParams,
+    models: &models::AsrModels,
+    sink: Option<&crate::progress::ProgressSink>,
+    cuts: &[(u64, u64)],
+) -> Result<Transcript, PipelineError> {
+    let chunks: Vec<vad::SpeechChunk> = vad::segments(samples, params, &models.vad)?
+        .into_iter()
+        .filter(|chunk| !in_cut(chunk, cuts))
+        .collect();
     let texts = whisper::recognize_all(&chunks, params, models, sink)?;
 
     // Спикеры считаются всегда: REQ-00010 — диаризация обязательна.

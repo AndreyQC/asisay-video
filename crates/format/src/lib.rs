@@ -96,10 +96,28 @@ pub struct TextBlock {
 /// (REQ-00007), поэтому реплики вложены в сцену, а не наоборот.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
+    /// Идентификатор сцены — **начало сцены в миллисекундах** от начала
+    /// записи (REQ-00020).
+    ///
+    /// Идентификатор постоянен: он не зависит от позиции сцены в списке,
+    /// не меняется при правке границ, разбивке и слиянии и не переиспользуется
+    /// после слияния.
     pub scene_id: u32,
     pub t_start: Timecode,
     pub t_end: Timecode,
-    /// Путь к кадру относительно каталога представления: `frames/s042.png`.
+    /// Начало сцены, мс от начала записи (REQ-00020).
+    ///
+    /// Число рядом с таймкодом: без него не сравнить диапазоны, не посчитать
+    /// идентификатор и не построить выключки (REQ-00021).
+    #[serde(default)]
+    pub t_start_ms: u64,
+    /// Конец сцены, мс от начала записи (REQ-00020).
+    #[serde(default)]
+    pub t_end_ms: u64,
+    /// Путь к кадру относительно каталога представления: `frames/s000000000.png`.
+    ///
+    /// Имя привязано к `scene_id`, а не к позиции: после разбивки имена
+    /// существующих кадров не переименовываются (REQ-00020).
     pub frame: String,
     /// Текст, распознанный на кадре (REQ-00005).
     pub ocr_text: String,
@@ -128,13 +146,121 @@ pub struct Scene {
     /// сцена сама указывает на свой кадр, и видно, у какой сцены его нет.
     #[serde(default)]
     pub frame_color: Option<String>,
+    /// Сцена выключена — «не распознавать» (REQ-00021).
+    ///
+    /// Флаг — применённое состояние разметки: у выключенной сцены нет кадра,
+    /// OCR, описания и реплик, и она не попадает в представление и поиск.
+    /// Сама разметка лежит в `cuts.json` рядом с результатом.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub disabled: bool,
+}
+
+/// Поле «включено» пишется только когда сцена выключена: лишнее поле в
+/// каждой строке `scenes.jsonl` ничего не добавляет.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Пометка выключенной сцены (REQ-00021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cut {
+    /// Идентификатор сцены (REQ-00020).
+    pub scene_id: u32,
+    /// Причина: «пауза», «шум», «не по теме» — по желанию.
+    #[serde(default)]
+    pub reason: String,
+}
+
+/// Разметка выключенных сцен — файл `cuts.json` рядом с результатом
+/// (REQ-00021).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cuts {
+    /// Версия формата разметки.
+    #[serde(default = "cuts_version")]
+    pub version: u32,
+    /// Список выключенных сцен.
+    #[serde(default)]
+    pub cuts: Vec<Cut>,
+}
+
+impl Default for Cuts {
+    fn default() -> Self {
+        Self {
+            version: cuts_version(),
+            cuts: Vec::new(),
+        }
+    }
+}
+
+impl Cuts {
+    /// Помечена ли сцена.
+    pub fn contains(&self, scene_id: u32) -> bool {
+        self.cuts.iter().any(|cut| cut.scene_id == scene_id)
+    }
+
+    /// Причина пометки, если есть.
+    pub fn reason(&self, scene_id: u32) -> Option<&str> {
+        self.cuts
+            .iter()
+            .find(|cut| cut.scene_id == scene_id)
+            .map(|cut| cut.reason.as_str())
+    }
+
+    /// Пометить сцену (или обновить причину).
+    pub fn mark(&mut self, scene_id: u32, reason: &str) {
+        match self.cuts.iter_mut().find(|cut| cut.scene_id == scene_id) {
+            Some(cut) => cut.reason = reason.to_string(),
+            None => self.cuts.push(Cut {
+                scene_id,
+                reason: reason.to_string(),
+            }),
+        }
+        self.cuts.sort_by_key(|cut| cut.scene_id);
+    }
+
+    /// Снять пометку.
+    pub fn unmark(&mut self, scene_id: u32) -> bool {
+        let before = self.cuts.len();
+        self.cuts.retain(|cut| cut.scene_id != scene_id);
+        self.cuts.len() != before
+    }
+}
+
+/// Версия формата разметки выключек по умолчанию.
+pub fn cuts_version() -> u32 {
+    1
+}
+
+/// Ссылка на исходную запись и её параметры (REQ-00019).
+///
+/// Без этих данных результат нельзя воспроизвести: UI не знает, что играть,
+/// а ручная разбивка сцен — откуда взять кадр для новой части (REQ-00020).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SourceMeta {
+    /// Путь к исходной записи на диске.
+    pub path: String,
+    /// Длительность записи, мс от начала записи.
+    pub duration_ms: u64,
+    /// Ширина кадра, пиксели.
+    pub width: u32,
+    /// Высота кадра, пиксели.
+    pub height: u32,
+    /// Частота кадров, кадров в секунду.
+    pub fps: f64,
+}
+
+impl SourceMeta {
+    /// Длительность записи, секунды.
+    pub fn duration_s(&self) -> f64 {
+        self.duration_ms as f64 / 1000.0
+    }
 }
 
 /// Метаданные представления: версия пайплайна и параметры моделей.
 ///
 /// Читаются программно — по ним понятно, какими моделями и настройками
 /// получен результат (REQ-00009).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PipelineMeta {
     pub pipeline_version: String,
     /// Модели и их версии: `asr` → `large-v3-turbo`, `ocr` → … .
@@ -143,7 +269,18 @@ pub struct PipelineMeta {
     /// Параметры пайплайна: пороги детекта, модель описаний и пр.
     #[serde(default)]
     pub params: BTreeMap<String, String>,
+    /// Ссылка на исходную запись (REQ-00019).
+    #[serde(default)]
+    pub source: Option<SourceMeta>,
     pub created_at: String,
+}
+
+/// Снять метку порядка байтов (BOM) в начале текста.
+///
+/// Файлы результата читает и правит человек: редактор или скрипт может
+/// оставить BOM, а он ломает разбор JSON.
+pub fn strip_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 /// Разбор таймкода `ЧЧ:ММ:СС.мс` в секунды.
@@ -179,6 +316,46 @@ pub fn format_timecode(seconds: f64) -> String {
     let m = (total_s / 60) % 60;
     let h = total_s / 3600;
     format!("{h:02}:{m:02}:{s:02}.{ms:03}")
+}
+
+/// Разбор таймкода в миллисекунды (REQ-00020).
+pub fn parse_timecode_ms(tc: &str) -> Result<u64, String> {
+    Ok((parse_timecode(tc)? * 1000.0).round().max(0.0) as u64)
+}
+
+/// Формирование таймкода из миллисекунд (REQ-00020).
+pub fn format_timecode_ms(ms: u64) -> String {
+    format_timecode(ms as f64 / 1000.0)
+}
+
+/// Имя файла кадра сцены — по её идентификатору (REQ-00020).
+///
+/// Имя не зависит от позиции сцены в списке: после разбивки имена уже
+/// существующих кадров не переименовываются, у новой сцены — свой кадр.
+pub fn frame_file_name(scene_id: u32) -> String {
+    format!("s{scene_id:09}.png")
+}
+
+/// Путь к кадру сцены относительно каталога представления (REQ-00020).
+pub fn frame_rel_path(scene_id: u32) -> String {
+    format!("frames/{}", frame_file_name(scene_id))
+}
+
+impl Scene {
+    /// Привести числовые границы к таймкодам (REQ-00020).
+    ///
+    /// Таймкод — источник истины для текущих границ: числовые поля обязаны
+    /// совпадать с ним, иначе их расхождение разъехало бы сцены, выключки и
+    /// идентификаторы. Идентификатор при этом не трогается — он зафиксирован
+    /// при создании сцены и за границами не следует (REQ-00020).
+    pub fn normalize_times(&mut self) {
+        if let Ok(start) = parse_timecode_ms(&self.t_start) {
+            self.t_start_ms = start;
+        }
+        if let Ok(end) = parse_timecode_ms(&self.t_end) {
+            self.t_end_ms = end;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -284,7 +461,9 @@ mod tests {
             scene_id: 42,
             t_start: "00:23:14.200".into(),
             t_end: "00:23:41.000".into(),
-            frame: "frames/s042.png".into(),
+            t_start_ms: 1_394_200,
+            t_end_ms: 1_421_000,
+            frame: "frames/s000000042.png".into(),
             ocr_text: "Создать\nБыстрая".into(),
             visual_desc: String::new(),
             utterances: Vec::new(),
@@ -307,6 +486,7 @@ mod tests {
                 height: 30.0,
             }],
             frame_color: None,
+            disabled: false,
         };
         let line = serde_json::to_string(&scene).expect("сериализуется");
         assert!(line.contains("\"roi\""));

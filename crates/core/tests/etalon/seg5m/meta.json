@@ -1,5 +1,5 @@
 {
-  "pipeline_version": "0.1.0",
+  "pipeline_version": "0.2.0",
   "models": {
     "asr": "large-v3-turbo",
     "speaker": "3dspeaker",
@@ -24,7 +24,7 @@
     "detect.frames_above_threshold": "81",
     "detect.frames_total": "4800",
     "detect.min_component_px": "650",
-    "detect.reference_indices": "[0,773,1754,1771,1911,1956,1966,1991,2002,3675]",
+    "detect.reference_indices": "{\"0\":0,\"47813\":773,\"109125\":1754,\"110188\":1771,\"118938\":1911,\"121750\":1956,\"122375\":1966,\"123938\":1991,\"124625\":2002,\"229188\":3675}",
     "detect.scene_threshold": "0.015",
     "detect.scroll": "shift_y<=120,shift_x<=200,match<=0.02,drop>=0.9,coverage>=0.5",
     "detect.scroll_candidates": "0",

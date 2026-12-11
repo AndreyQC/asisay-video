@@ -84,9 +84,18 @@ pub struct JoinStats {
 /// Реплика вне всех сцен (запись началась не с начала сцены) привязывается
 /// к ближайшей по времени — иначе часть речи потерялась бы.
 pub fn attach_utterances(scenes: &mut [Scene], transcript: &Transcript) -> JoinStats {
-    let bounds: Vec<(f64, f64)> = scenes
+    // Выключенные сцены (REQ-00021) реплик не получают: они не попадают ни
+    // в представление, ни в поиск.
+    let enabled: Vec<usize> = scenes
         .iter()
-        .map(|scene| {
+        .enumerate()
+        .filter(|(_, scene)| !scene.disabled)
+        .map(|(index, _)| index)
+        .collect();
+    let bounds: Vec<(f64, f64)> = enabled
+        .iter()
+        .map(|index| {
+            let scene = &scenes[*index];
             (
                 parse_timecode(&scene.t_start).unwrap_or(0.0),
                 parse_timecode(&scene.t_end).unwrap_or(0.0),
@@ -131,11 +140,14 @@ pub fn attach_utterances(scenes: &mut [Scene], transcript: &Transcript) -> JoinS
         let target = match best {
             Some((index, _)) => {
                 stats.attached += 1;
-                index
+                enabled[index]
             }
             None => {
                 stats.orphan_utterances += 1;
-                nearest_scene(&bounds, start)
+                match nearest_scene(&bounds, start) {
+                    Some(index) => enabled[index],
+                    None => continue,
+                }
             }
         };
         if let Some(scene) = scenes.get_mut(target) {
@@ -143,13 +155,16 @@ pub fn attach_utterances(scenes: &mut [Scene], transcript: &Transcript) -> JoinS
         }
     }
 
-    stats.silent_scenes = scenes.iter().filter(|s| s.utterances.is_empty()).count();
+    stats.silent_scenes = scenes
+        .iter()
+        .filter(|scene| !scene.disabled && scene.utterances.is_empty())
+        .count();
     stats
 }
 
 /// Ближайшая по времени сцена.
-fn nearest_scene(bounds: &[(f64, f64)], moment: f64) -> usize {
-    let mut best = 0usize;
+fn nearest_scene(bounds: &[(f64, f64)], moment: f64) -> Option<usize> {
+    let mut best: Option<usize> = None;
     let mut best_distance = f64::MAX;
     for (index, (start, end)) in bounds.iter().enumerate() {
         let distance = if moment < *start {
@@ -161,7 +176,7 @@ fn nearest_scene(bounds: &[(f64, f64)], moment: f64) -> usize {
         };
         if distance < best_distance {
             best_distance = distance;
-            best = index;
+            best = Some(index);
         }
     }
     best
@@ -237,6 +252,14 @@ fn cut_by_word(text: &str, quota: usize) -> String {
 /// 4. если бюджета не хватает даже при пустом тексте сцен, описания
 ///    укорачиваются — до последнего возможного предела.
 pub fn build_representation(scenes: &[Scene], params: &JoinParams) -> Representation {
+    // Выключенные сцены (REQ-00021) в представление не попадают: ни
+    // заголовка, ни текста, ни реплик.
+    let active: Vec<Scene> = scenes
+        .iter()
+        .filter(|scene| !scene.disabled)
+        .cloned()
+        .collect();
+    let scenes = &active[..];
     let common = common_lines(scenes, params);
     let parts = split_scenes(scenes, &common);
     // Цель — сам бюджет; допуск (±30 %) — граница приёмки, а не рабочий лимит.
@@ -780,7 +803,7 @@ mod tests {
     #[test]
     fn scene_keeps_minimum_text_even_when_trimmed() {
         // Сцена без описания не остаётся пустой, даже если бюджет жмёт.
-        let mut scenes = vec![scene(
+        let scenes = vec![scene(
             1,
             "00:00:00.000",
             "00:00:10.000",

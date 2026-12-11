@@ -65,10 +65,13 @@ impl Default for FrameParams {
 
 /// Извлечение кадра сцены в файл PNG.
 ///
-/// `index` — номер кадра в исходном видео; `fps` — частота кадров записи.
+/// `index` — номер кадра в исходном видео; `fps` — частота кадров записи;
+/// `scene_id` — идентификатор сцены: имя файла привязано к нему, а не к
+/// позиции сцены в списке (REQ-00020).
 pub fn extract_frame(
     video: &Path,
     index: u64,
+    scene_id: u32,
     fps: f64,
     width: u32,
     height: u32,
@@ -78,6 +81,7 @@ pub fn extract_frame(
 ) -> Result<PathBuf, PipelineError> {
     let mut paths = extract::extract_scene_frames(
         video,
+        &[scene_id],
         &[index],
         fps,
         width,

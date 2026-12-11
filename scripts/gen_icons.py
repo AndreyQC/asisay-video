@@ -5,14 +5,21 @@
 Скрипт не требует внешних библиотек — PNG пишется напрямую (zlib + struct),
 ICO собирается из PNG-иконок.
 
+Иконки кладутся в `src-tauri/icons` — каталог, который читает Tauri-бандл
+(список `bundle.icon` в `src-tauri/tauri.conf.json`).
+
 Запуск:  python scripts/gen_icons.py
 """
 
+import json
 import struct
 import zlib
 from pathlib import Path
 
-OUT = Path(__file__).resolve().parent.parent / "crates" / "ui" / "src-tauri" / "icons"
+# Иконки читает Tauri-бандл: пути из bundle.icon в src-tauri/tauri.conf.json
+# считаются от src-tauri/, то есть фактический каталог — src-tauri/icons.
+OUT = Path(__file__).resolve().parent.parent / "src-tauri" / "icons"
+TAURI_CONF = OUT.parent / "tauri.conf.json"
 
 BG = (17, 24, 39)        # тёмный фон
 FG = (96, 165, 250)      # синий акцент
@@ -99,6 +106,14 @@ def ico(images: list[tuple[int, bytes]]) -> bytes:
     return header + entries + payloads
 
 
+def bundle_icons() -> list[str]:
+    """Иконки, перечисленные в bundle.icon конфига Tauri."""
+    if not TAURI_CONF.exists():
+        return []
+    conf = json.loads(TAURI_CONF.read_text(encoding="utf-8"))
+    return list(conf.get("bundle", {}).get("icon", []))
+
+
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
 
@@ -113,6 +128,13 @@ def main() -> None:
     ico_data = ico([(s, rendered[s]) for s in (32, 128, 256)])
     (OUT / "icon.ico").write_bytes(ico_data)
     print("записан icon.ico")
+
+    missing = [name for name in bundle_icons() if not (OUT.parent / name).exists()]
+    if missing:
+        raise SystemExit(
+            f"в bundle.icon есть иконки, которых нет в {OUT}: {', '.join(missing)}"
+        )
+    print(f"каталог {OUT} соответствует bundle.icon")
 
 
 if __name__ == "__main__":

@@ -26,10 +26,15 @@ pub const DEFAULT_MAX_THREADS: usize = 8;
 
 /// Извлечь кадры сцен и записать их как PNG в `out_dir`.
 ///
-/// `indices` — номера кадров в исходном видео (опорные кадры сцен).
+/// `scene_ids` — идентификаторы сцен, `indices` — номера кадров в исходном
+/// видео (опорные кадры сцен). Имя файла определяется идентификатором сцены,
+/// а не её позицией: после разбивки имена уже существующих кадров не
+/// переименовываются (REQ-00020).
+///
 /// Возвращает пути к записанным файлам в том же порядке.
 pub fn extract_scene_frames(
     video: &Path,
+    scene_ids: &[u32],
     indices: &[u64],
     fps: f64,
     width: u32,
@@ -41,6 +46,13 @@ pub fn extract_scene_frames(
     if fps <= 0.0 {
         return Err(PipelineError::Invalid(format!(
             "некорректная частота кадров: {fps}"
+        )));
+    }
+    if scene_ids.len() != indices.len() {
+        return Err(PipelineError::Invalid(format!(
+            "сцен и опорных кадров разное число: {} и {}",
+            scene_ids.len(),
+            indices.len()
         )));
     }
     std::fs::create_dir_all(out_dir)?;
@@ -67,7 +79,7 @@ pub fn extract_scene_frames(
                         out_dir,
                         tools,
                         params,
-                        position,
+                        scene_ids[position],
                     ) {
                         Ok(path) => paths.lock().expect("счётчик путей").push((position, path)),
                         // Ошибка одного кадра не должна блокировать остальные.
@@ -98,12 +110,12 @@ fn extract_one(
     out_dir: &Path,
     tools: &FfmpegTools,
     params: &FrameParams,
-    position: usize,
+    scene_id: u32,
 ) -> Result<PathBuf, PipelineError> {
     let time = index as f64 / fps;
     let raw = tools.grab_gray_frame(video, time, width, height)?;
     let image = super::prep::prepare(&raw, width, height, params)?;
-    let path = out_dir.join(format!("s{:03}.png", position + 1));
+    let path = out_dir.join(asisay_video_format::frame_file_name(scene_id));
     image
         .save(&path)
         .map_err(|e| PipelineError::Io(format!("запись кадра {}: {e}", path.display())))?;
@@ -127,6 +139,7 @@ mod tests {
         let tools = FfmpegTools::new("ffmpeg", "ffprobe");
         let err = extract_scene_frames(
             Path::new("video.mp4"),
+            &[0],
             &[0],
             0.0,
             1920,

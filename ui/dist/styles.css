@@ -489,3 +489,231 @@ button.primary {
   font-size: 12px;
   padding: 8px 0;
 }
+
+/* --- Воспроизведение записи (REQ-00019) ---------------------------------- */
+
+.player-panel {
+  grid-column: 1 / -1;
+}
+
+.player-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+}
+
+.player {
+  flex: 1;
+  min-width: 0;
+  max-height: 320px;
+  background: #000;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.player-side {
+  width: 320px;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.player-side .edit-error {
+  margin: 0;
+}
+
+.player-side .field {
+  margin-bottom: 0;
+}
+
+input.volume {
+  flex: 1;
+  min-width: 90px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  accent-color: var(--accent);
+}
+
+input.volume:focus {
+  outline: none;
+  border: none;
+}
+
+/* Реплика — точка старта воспроизведения: на неё можно щёлкнуть. */
+.utterance {
+  cursor: pointer;
+}
+
+.utterance:hover {
+  background: var(--accent-soft);
+}
+
+.utterance-play {
+  padding: 0 6px;
+  margin-right: 6px;
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+/* Сцена, которая сейчас играет. */
+.scene.playing {
+  border-color: var(--ok);
+}
+
+/* --- Таймлайн сцен (REQ-00018) ------------------------------------------- */
+
+.timeline-panel {
+  grid-column: 1 / -1;
+}
+
+.timeline-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+
+.timeline-toolbar label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.timeline-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel-2);
+  padding: 6px 0 0;
+}
+
+.timeline {
+  position: relative;
+  height: 92px;
+  min-width: 100%;
+}
+
+.timeline-blocks {
+  position: absolute;
+  inset: 0 0 22px 0;
+}
+
+.timeline-block {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--accent-soft);
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.timeline-block:hover {
+  border-color: var(--accent);
+}
+
+.timeline-block.current {
+  border-color: var(--ok);
+  background: rgba(74, 222, 128, 0.2);
+}
+
+.timeline-label {
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Реплика внутри блока сцены — по действующему правилу join. */
+.timeline-utterance {
+  position: absolute;
+  bottom: 3px;
+  height: 4px;
+  min-width: 1px;
+  background: var(--accent);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
+.timeline-ticks {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 20px;
+}
+
+.timeline-tick {
+  position: absolute;
+  bottom: 0;
+  height: 100%;
+  border-left: 1px solid var(--line);
+}
+
+.timeline-tick span {
+  position: absolute;
+  left: 3px;
+  top: 1px;
+  font-size: 10px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.timeline-cursor {
+  position: absolute;
+  top: 0;
+  bottom: 20px;
+  width: 0;
+  border-left: 1px dashed var(--warn);
+  pointer-events: none;
+}
+
+.timeline-cursor span {
+  position: absolute;
+  left: 3px;
+  top: 0;
+  font-size: 10px;
+  color: var(--warn);
+  white-space: nowrap;
+}
+
+.timeline-panel .hint {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 8px 0 0;
+}
+
+/* --- Выключенные сцены (REQ-00021) ---------------------------------------- */
+
+.scene.cut {
+  border-style: dashed;
+  opacity: 0.75;
+}
+
+.cut-badge {
+  display: inline-block;
+  font-size: 10px;
+  color: var(--warn);
+  border: 1px solid var(--warn);
+  border-radius: 4px;
+  padding: 0 5px;
+  margin-bottom: 3px;
+}
+
+.timeline-block.cut {
+  background: repeating-linear-gradient(
+    45deg,
+    rgba(251, 191, 36, 0.18),
+    rgba(251, 191, 36, 0.18) 4px,
+    transparent 4px,
+    transparent 8px
+  );
+  border-color: var(--warn);
+}
