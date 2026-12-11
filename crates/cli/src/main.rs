@@ -833,6 +833,16 @@ fn cmd_cuts(args: &[String]) -> Result<(), String> {
 
     if apply {
         let params = asisay_video_core::pipeline::RunParams::default();
+        // Исходная запись для восстановления сцены — из метаданных
+        // результата, если не задана явно (как в `split`). Если файла нет,
+        // сцена остаётся выключенной и попадает в отчёт `not_restored`.
+        let video = match video {
+            Some(video) => Some(video),
+            None => asisay_video_core::pipeline::read_meta(&out)
+                .source
+                .map(|source| PathBuf::from(source.path))
+                .filter(|path| path.is_file()),
+        };
         let report = asisay_video_core::cuts::apply_cuts(&out, &params, video.as_deref())
             .map_err(|e| e.to_string())?;
         println!("выключено сцен: {}", report.scenes.len());

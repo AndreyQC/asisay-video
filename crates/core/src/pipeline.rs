@@ -186,9 +186,16 @@ pub fn run_with_progress(
                     // OCR — локально, на моделях из конфигурации.
                     let models = crate::frame::ocr::ensure_models(&crate::frame::ocr::models_dir())?;
                     let engine = models.engine()?;
+                    // Имя файла кадра — по идентификатору сцены: запись сцены
+                    // хранит путь `frames/sNNN.png` (от каталога результата),
+                    // а слой OCR читает кадры из каталога `frames/` — путь
+                    // строится по идентификатору, чтобы обе записи совпадали
+                    // (REQ-00020).
                     let frames: Vec<(usize, String)> = targets
                         .iter()
-                        .map(|(position, _, _)| (*position, scenes[*position].frame.clone()))
+                        .map(|(position, id, _)| {
+                            (*position, asisay_video_format::frame_file_name(*id))
+                        })
                         .collect();
                     let mut results = recognize_all(&engine, &out.join("frames"), &frames, sink)?;
                     for (position, blocks) in results.drain(..) {
@@ -336,8 +343,8 @@ fn report(sink: Option<&ProgressSink>, progress: Progress) {
 /// ONNX Runtime), поэтому параллелизм по кадрам и по блокам не смешивается:
 /// каждый кадр обрабатывается целиком в своём потоке.
 ///
-/// `frames` — пары «позиция сцены, путь к кадру»: кадр берётся по ссылке
-/// сцены, поэтому имя файла не важно (REQ-00020).
+/// `frames` — пары «позиция сцены, имя файла кадра в каталоге `frames/`»:
+/// имя однозначно задаётся идентификатором сцены (REQ-00020).
 ///
 /// Возвращаются блоки с геометрией, а не готовый текст: текст склеивается
 /// из них на месте, а геометрия нужна для сопоставления с выделенным
@@ -825,5 +832,17 @@ mod tests {
         let back = read_scenes(&dir).expect("сцены прочитаны");
         assert_eq!(back, scenes);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ocr_frame_file_matches_the_path_stored_in_the_scene() {
+        // Слой OCR читает кадры из каталога `frames/`, а запись сцены хранит
+        // путь `frames/sNNN.png` от каталога результата — обе записи должны
+        // указывать на один и тот же файл (REQ-00020).
+        let scene_id = 12_345u32;
+        let relative = asisay_video_format::frame_rel_path(scene_id);
+        let in_frames_dir =
+            Path::new("frames").join(asisay_video_format::frame_file_name(scene_id));
+        assert_eq!(Path::new(&relative), in_frames_dir);
     }
 }
