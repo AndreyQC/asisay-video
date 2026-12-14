@@ -22,6 +22,17 @@ const state = {
   regionText: null,
   // Выделение активной сцены в координатах цветного кадра.
   colorRoi: null,
+  // Слои текущего или последнего прогона (имена для машины): по ним
+  // отмечаются этапы (REQ-00022).
+  runStages: [],
+  // Текущий прогон — «Анализ сцен»: только детект (REQ-00022).
+  analysis: false,
+  // Слой сцен каталога результата — по нему решает, что выполнит
+  // «Обработать» (REQ-00022); null — ещё не спрашивали.
+  layer: null,
+  // Каталог результата, из которого показаны сцены; пусто — сцены не из
+  // каталога результата.
+  scenesOut: "",
 };
 
 // --- Хелперы ---------------------------------------------------------------
@@ -99,7 +110,14 @@ function resetStages() {
 
 // --- Запуск обработки ------------------------------------------------------
 
-async function startRun() {
+// Слои после детекта: их выполняет «Обработать», когда сцены этой записи уже
+// лежат в каталоге результата (REQ-00022).
+const STAGES_AFTER_DETECT = ["frame", "asr", "join", "index", "desc"];
+
+// Запустить прогон. `stages` — слои прогона; «Анализ сцен» передаёт один
+// детект, «Обработать» без аргумента сама решает, полный это прогон или
+// продолжение после анализа.
+async function startRun(stages, analysis) {
   if (state.running) return;
   const video = el("video-path").value.trim();
   const out = el("out-path").value.trim();
@@ -115,19 +133,31 @@ async function startRun() {
   const tokens = parseInt(el("tokens").value, 10);
   const threads = parseInt(el("threads").value, 10);
 
+  // Сцены этой записи уже есть — детект не повторяется, ручные правки сцен
+  // не затираются (REQ-00022).
+  if (!stages) {
+    await refreshRunPlan();
+    stages = state.layer && state.layer.sameRecording ? STAGES_AFTER_DETECT : [];
+  }
+
   state.running = true;
+  state.analysis = Boolean(analysis);
   state.out = out;
-  el("run").disabled = true;
+  state.runStages =
+    stages.length > 0
+      ? stages
+      : Array.from(el("stages").querySelectorAll("li"), (item) => item.dataset.slug);
+  setRunButtons(true);
   resetStages();
   resetProgress();
-  setStatus("обработка запущена…");
+  setStatus(state.analysis ? "анализ сцен запущен…" : "обработка запущена…");
 
   try {
     await invoke("start_run", {
       request: {
         video,
         out,
-        stages: [],
+        stages,
         asrPrompt: el("prompt").value.trim() || null,
         joinTargetTokens: Number.isFinite(tokens) ? tokens : null,
         threads: Number.isFinite(threads) && threads > 0 ? threads : null,
@@ -135,8 +165,51 @@ async function startRun() {
     });
   } catch (error) {
     state.running = false;
-    el("run").disabled = false;
+    setRunButtons(false);
     setStatus(String(error), "error");
+  }
+}
+
+// Кнопки запуска на время прогона недоступны обе: прогон один.
+function setRunButtons(disabled) {
+  el("run").disabled = disabled;
+  el("analyze").disabled = disabled;
+}
+
+// «Анализ сцен»: только детект — сцены выделяются на таймлайне, остальное
+// ждёт «Обработать» (REQ-00022).
+function analyzeScenes() {
+  return startRun(["scene"], true);
+}
+
+function runProcessing() {
+  return startRun(null, false);
+}
+
+let planTicket = 0;
+
+// Что выполнит «Обработать» (REQ-00022): продолжение после «Анализа сцен» —
+// сцены этой записи уже в каталоге результата, — или полный прогон.
+async function refreshRunPlan() {
+  const video = el("video-path").value.trim();
+  const out = el("out-path").value.trim();
+  const ticket = ++planTicket;
+  state.layer = null;
+  if (!video || !out) {
+    el("run-plan").textContent = "";
+    return;
+  }
+  try {
+    const layer = await invoke("scene_layer", { out, video });
+    if (ticket !== planTicket) return;
+    state.layer = layer;
+    el("run-plan").textContent = layer.sameRecording
+      ? `Обработать продолжит с этапа кадров: сцены этой записи уже есть (${layer.scenes}). ` +
+        "Пересчитать сцены — «Анализ сцен»."
+      : "Обработать выполнит полный прогон, с детектом сцен.";
+  } catch (error) {
+    if (ticket !== planTicket) return;
+    el("run-plan").textContent = "";
   }
 }
 
@@ -163,8 +236,16 @@ function setProgress(payload) {
   bar.hidden = false;
   fill.style.width = `${Math.max(0, Math.min(100, payload.percent))}%`;
 
+  // Ядро присылает номер и число слоёв в змеином регистре (`stage_index`):
+  // читаются оба написания, иначе строка хода показывала «этап NaN».
+  const stageIndex = payload.stageIndex ?? payload.stage_index;
+  const stageCount = payload.stageCount ?? payload.stage_count;
   const counter = payload.total > 0 ? ` ${payload.done}/${payload.total}` : "";
-  meta.textContent = `${Math.round(payload.percent)}% · этап ${payload.stageIndex + 1} из ${payload.stageCount}${counter}`;
+  const stage =
+    Number.isInteger(stageIndex) && stageCount > 0
+      ? ` · этап ${stageIndex + 1} из ${stageCount}`
+      : "";
+  meta.textContent = `${Math.round(payload.percent)}%${stage}${counter}`;
 }
 
 function resetProgress() {
@@ -180,12 +261,14 @@ function resetProgress() {
 async function onFinished(event) {
   const summary = event.payload;
   state.running = false;
-  el("run").disabled = false;
+  setRunButtons(false);
+  // Отмечаются только слои, что входили в прогон: «Анализ сцен» выполняет
+  // один детект, остальные этапы ждут «Обработать» (REQ-00022).
   el("stages")
     .querySelectorAll("li")
     .forEach((item) => {
       item.classList.remove("active");
-      item.classList.add("done");
+      item.classList.toggle("done", state.runStages.includes(item.dataset.slug));
     });
   // Пайплайн дошёл до конца — полоса полная.
   const bar = el("progress");
@@ -196,18 +279,32 @@ async function onFinished(event) {
   }
   const meta = el("progress-meta");
   if (meta) meta.textContent = "100% · готово";
-  setStatus(
-    `готово: ${summary.scenes} сцен, ${summary.utterances} реплик, ` +
-      `представление ~${summary.representationTokens} токенов`,
-    "ok"
-  );
+  if (state.analysis) {
+    setStatus(
+      `анализ сцен готов: ${summary.scenes} сцен — выделены на таймлайне; ` +
+        "поправьте границы и нажмите «Обработать»",
+      "ok"
+    );
+  } else {
+    setStatus(
+      `готово: ${summary.scenes} сцен, ${summary.utterances} реплик, ` +
+        `представление ~${summary.representationTokens} токенов`,
+      "ok"
+    );
+  }
   await loadScenes();
+  // После обработки у открытой сцены появился кадр — панель перерисовывается,
+  // иначе до повторного выбора висело бы «кадр ещё не создан».
+  if (!state.analysis && state.activeScene) {
+    const open = state.scenes.find((scene) => scene.sceneId === state.activeScene.sceneId);
+    if (open) await selectScene(open.sceneId);
+  }
   await loadSpeakers();
 }
 
 function onFailed(event) {
   state.running = false;
-  el("run").disabled = false;
+  setRunButtons(false);
   setStatus(String(event.payload), "error");
 }
 
@@ -236,7 +333,7 @@ function initPlayer() {
   video.addEventListener("error", onPlayerError);
 
   el("media-pick").addEventListener("click", pickAndSetMedia);
-  el("media-reload").addEventListener("click", loadMedia);
+  el("media-reload").addEventListener("click", () => loadMedia(true));
   el("player-go").addEventListener("click", goToMoment);
   el("player-prev").addEventListener("click", () => stepScene(-1));
   el("player-next").addEventListener("click", () => stepScene(1));
@@ -251,21 +348,34 @@ function initPlayer() {
 
 // Запись из метаданных результата: ссылка лежит в `meta.json` и переживает
 // перезапуск интерфейса.
-async function loadMedia() {
+// `force` — перезагрузить источник и у той же записи (кнопка
+// «Переподключить»); перечитка сцен плеер не перезагружает.
+async function loadMedia(force) {
   const out = el("out-path").value.trim();
   if (!out) return;
   try {
     const view = await invoke("media_source", { out });
-    applyMedia(view);
+    applyMedia(view, Boolean(force));
   } catch (error) {
     showMediaError(String(error));
   }
 }
 
-function applyMedia(view) {
-  player.media = view;
+// `force` — перезагрузить источник и у той же записи («Переподключить»).
+function applyMedia(view, force) {
   const video = el("player");
   const error = el("media-error");
+  // Та же запись уже в плеере: источник не перезагружается. Адрес записи
+  // меняется при каждом подключении, а перезагрузка сбрасывала бы позицию
+  // воспроизведения после каждой перечитки сцен.
+  const sameRecording =
+    !force &&
+    view.available &&
+    player.media &&
+    player.media.available &&
+    player.media.path === view.path &&
+    video.getAttribute("src");
+  player.media = view;
 
   if (!view.available) {
     video.removeAttribute("src");
@@ -273,16 +383,20 @@ function applyMedia(view) {
     video.hidden = true;
     el("media-meta").textContent = "";
     showMediaError(view.error || "запись недоступна");
+    renderTimeline();
     return;
   }
 
   error.hidden = true;
   video.hidden = false;
-  if (video.getAttribute("src") !== view.url) {
+  if (!sameRecording && video.getAttribute("src") !== view.url) {
     video.setAttribute("src", view.url);
     video.load();
   }
   el("media-meta").textContent = `${view.path} · ${formatDuration(view.durationMs)}`;
+  // Шкала строится по длительности записи — до какого-либо прогона
+  // (REQ-00022).
+  renderTimeline();
 }
 
 function showMediaError(message) {
@@ -309,6 +423,37 @@ async function pickAndSetMedia() {
       showMediaError(view.error || "запись недоступна");
     }
   } catch (error) {
+    showMediaError(String(error));
+  }
+}
+
+// Запись выбрана в форме обработки: подключить её к плееру сразу, без
+// прогона (REQ-00022). Одного поля мало — подключение ждёт и запись, и
+// каталог результата: ссылка на запись хранится в его `meta.json`.
+// Вызывается вместе с `refreshRunPlan` (`sourceFieldsChanged`).
+let attachTicket = 0;
+
+async function attachPickedVideo() {
+  const out = el("out-path").value.trim();
+  const path = el("video-path").value.trim();
+  if (!out || !path) return;
+  // Ответы приходят в порядке выполнения, а не вызова: устаревший ответ не
+  // должен подключать плеер к прежней записи.
+  const ticket = ++attachTicket;
+  try {
+    const view = await invoke("set_media", { out, path });
+    if (ticket !== attachTicket) return;
+    // Неудачное подключение не трогает плеер: опечатка в пути не должна
+    // отключать запись, которая уже подключена.
+    if (!view.available) {
+      showMediaError(view.error || "запись недоступна");
+      return;
+    }
+    state.out = out;
+    applyMedia(view);
+    setStatus("запись подключена — можно смотреть; сцены найдёт «Анализ сцен»", "ok");
+  } catch (error) {
+    if (ticket !== attachTicket) return;
     showMediaError(String(error));
   }
 }
@@ -361,6 +506,19 @@ function playFrom(seconds) {
 
 // Переход к соседней сцене: по кнопке, как в плеере.
 function stepScene(direction) {
+  // До анализа сцен кнопки перешагивают границы предварительных отрезков
+  // (REQ-00022).
+  if (!state.scenes.length && timeline.prelimStep > 0) {
+    const video = player.video;
+    if (!video || !video.getAttribute("src")) return;
+    const step = timeline.prelimStep;
+    const edge =
+      direction > 0
+        ? (Math.floor(video.currentTime / step) + 1) * step
+        : Math.ceil(video.currentTime / step - 1) * step;
+    if (edge >= 0 && edge < timeline.duration) playFrom(edge);
+    return;
+  }
   const scene = currentScene();
   if (!scene) return;
   const scenes = state.scenes;
@@ -430,6 +588,8 @@ const timeline = {
   duration: 0,
   // Момент под курсором, с.
   cursor: null,
+  // Шаг предварительной разбивки, с; 0 — на шкале блоки сцен (REQ-00022).
+  prelimStep: 0,
 };
 
 // Шаг меток времени: подбирается так, чтобы подписи не наезжали друг на
@@ -464,6 +624,16 @@ function initTimeline() {
           id !== null && parseInt(block.dataset.scene, 10) === id
         );
       });
+    // До анализа сцен подсвечивается текущий предварительный отрезок
+    // (REQ-00022).
+    const seconds = player.video ? player.video.currentTime : 0;
+    const current =
+      timeline.prelimStep > 0 ? Math.floor(seconds / timeline.prelimStep) : -1;
+    el("timeline-blocks")
+      .querySelectorAll(".timeline-seg")
+      .forEach((segment) => {
+        segment.classList.toggle("current", parseInt(segment.dataset.seg, 10) === current);
+      });
   };
 }
 
@@ -494,6 +664,71 @@ function tickStep(pxPerSecond) {
   return TIMELINE_STEPS[TIMELINE_STEPS.length - 1];
 }
 
+// Шаг предварительной разбивки (REQ-00022): «круглое» число секунд из ряда,
+// при котором отрезков получается не больше PRELIM_MAX_SEGMENTS.
+const PRELIM_STEPS = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600];
+const PRELIM_MAX_SEGMENTS = 100;
+
+function prelimStep(duration) {
+  for (const step of PRELIM_STEPS) {
+    if (duration <= step * PRELIM_MAX_SEGMENTS) return step;
+  }
+  // Запись длиннее ста часов: шаг растёт кратно часу.
+  return Math.ceil(duration / PRELIM_MAX_SEGMENTS / 3600) * 3600;
+}
+
+// Шаг — коротко: «30 с», «1 мин», «2 ч».
+function formatStep(step) {
+  if (step % 3600 === 0) return `${step / 3600} ч`;
+  if (step % 60 === 0) return `${step / 60} мин`;
+  return `${step} с`;
+}
+
+// Форма слова по числу: 1 отрезок, 2 отрезка, 5 отрезков.
+function plural(count, forms) {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return forms[0];
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return forms[1];
+  return forms[2];
+}
+
+const SEGMENT_WORDS = ["отрезок", "отрезка", "отрезков"];
+
+// Границы предварительных отрезков, с: `[начало, конец]`. Все равные,
+// последний — короче; остаток короче секунды отдельного отрезка не образует
+// — достаётся последнему.
+function prelimBounds(duration) {
+  const step = timeline.prelimStep;
+  const bounds = [];
+  for (let start = 0; start < duration; start += step) {
+    const end = duration - start < step + 1 ? duration : start + step;
+    bounds.push([start, end]);
+    // Последний отрезок дошёл до конца записи — остатка больше нет.
+    if (end === duration) break;
+  }
+  return bounds;
+}
+
+// Предварительная разбивка: равные отрезки на всю запись. Только
+// навигация — артефакт не заводится, сцен она не создаёт (REQ-00022).
+function prelimSegmentsHtml(duration, pxPerSecond) {
+  let html = "";
+  for (const [index, [start, end]] of prelimBounds(duration).entries()) {
+    const from = formatDuration(start * 1000);
+    const to = formatDuration(end * 1000);
+    const width = (end - start) * pxPerSecond;
+    const label = width > 70 ? `<span class="timeline-label">${from}</span>` : "";
+    html +=
+      `<div class="timeline-seg" data-seg="${index}" ` +
+      `style="left:${start * pxPerSecond}px;width:${width}px" ` +
+      `title="Предварительный отрезок ${from} — ${to}">` +
+      label +
+      `</div>`;
+  }
+  return html;
+}
+
 function renderTimeline() {
   const scenes = sortedScenes();
   const strip = el("timeline");
@@ -501,7 +736,11 @@ function renderTimeline() {
   const ticks = el("timeline-ticks");
   const scroll = el("timeline-scroll");
 
-  if (!scenes.length) {
+  // Шкала строится и без сцен — по длительности записи (REQ-00022); нет ни
+  // записи, ни сцен — показывать нечего.
+  const duration = timelineDuration();
+  if (duration <= 0) {
+    timeline.prelimStep = 0;
     blocks.innerHTML = "";
     ticks.innerHTML = "";
     strip.style.width = "100%";
@@ -509,7 +748,6 @@ function renderTimeline() {
     return;
   }
 
-  const duration = timelineDuration();
   const available = Math.max(320, scroll.clientWidth - 16);
   const fit = duration > 0 ? available / duration : 1;
   const pxPerSecond = fit * timeline.zoom;
@@ -519,35 +757,40 @@ function renderTimeline() {
   const width = Math.max(available, duration * pxPerSecond);
   strip.style.width = `${width}px`;
 
-  blocks.innerHTML = scenes
-    .map((scene) => {
-      const start = parseTimecode(scene.tStart);
-      const end = parseTimecode(scene.tEnd);
-      const left = start * pxPerSecond;
-      // Ширина пропорциональна длительности; минимальный пиксель — чтобы
-      // короткая сцена не схлопнулась (допуск приёмки — 1 px).
-      const blockWidth = Math.max(1, (end - start) * pxPerSecond);
-      const label =
-        blockWidth > 70 ? `<span class="timeline-label">${scene.tStart.slice(0, 8)}</span>` : "";
-      const utterances = (scene.utterances || [])
-        .map((utterance) => {
-          const uStart = parseTimecode(utterance.tStart);
-          const uEnd = parseTimecode(utterance.tEnd);
-          const offset = (uStart - start) * pxPerSecond;
-          const uWidth = Math.max(1, (uEnd - uStart) * pxPerSecond);
-          return `<span class="timeline-utterance" style="left:${offset}px;width:${uWidth}px"></span>`;
-        })
-        .join("");
-      return (
-        `<div class="timeline-block${scene.disabled ? " cut" : ""}" data-scene="${scene.sceneId}" ` +
-        `style="left:${left}px;width:${blockWidth}px" ` +
-        `title="Сцена ${scene.sceneId} · ${scene.tStart} — ${scene.tEnd}${scene.disabled ? " · не распознавать" : ""}">` +
-        label +
-        utterances +
-        `</div>`
-      );
-    })
-    .join("");
+  // До анализа сцен — предварительная разбивка равными отрезками
+  // (REQ-00022).
+  timeline.prelimStep = scenes.length ? 0 : prelimStep(duration);
+  blocks.innerHTML = scenes.length
+    ? scenes
+      .map((scene) => {
+        const start = parseTimecode(scene.tStart);
+        const end = parseTimecode(scene.tEnd);
+        const left = start * pxPerSecond;
+        // Ширина пропорциональна длительности; минимальный пиксель — чтобы
+        // короткая сцена не схлопнулась (допуск приёмки — 1 px).
+        const blockWidth = Math.max(1, (end - start) * pxPerSecond);
+        const label =
+          blockWidth > 70 ? `<span class="timeline-label">${scene.tStart.slice(0, 8)}</span>` : "";
+        const utterances = (scene.utterances || [])
+          .map((utterance) => {
+            const uStart = parseTimecode(utterance.tStart);
+            const uEnd = parseTimecode(utterance.tEnd);
+            const offset = (uStart - start) * pxPerSecond;
+            const uWidth = Math.max(1, (uEnd - uStart) * pxPerSecond);
+            return `<span class="timeline-utterance" style="left:${offset}px;width:${uWidth}px"></span>`;
+          })
+          .join("");
+        return (
+          `<div class="timeline-block${scene.disabled ? " cut" : ""}" data-scene="${scene.sceneId}" ` +
+          `style="left:${left}px;width:${blockWidth}px" ` +
+          `title="Сцена ${scene.sceneId} · ${scene.tStart} — ${scene.tEnd}${scene.disabled ? " · не распознавать" : ""}">` +
+          label +
+          utterances +
+          `</div>`
+        );
+      })
+      .join("")
+    : prelimSegmentsHtml(duration, pxPerSecond);
 
   const step = tickStep(pxPerSecond);
   let tickHtml = "";
@@ -558,8 +801,12 @@ function renderTimeline() {
   }
   ticks.innerHTML = tickHtml;
 
-  el("timeline-meta").textContent =
-    `${scenes.length} сцен · ${formatDuration(duration * 1000)} · ×${timeline.zoom}`;
+  const scale = `${formatDuration(duration * 1000)} · ×${timeline.zoom}`;
+  const segments = timeline.prelimStep > 0 ? prelimBounds(duration).length : 0;
+  el("timeline-meta").textContent = scenes.length
+    ? `${scenes.length} сцен · ${scale}`
+    : `предварительно: ${segments} ${plural(segments, SEGMENT_WORDS)} по ` +
+      `${formatStep(timeline.prelimStep)} · ${scale} — сцен нет, выполните «Анализ сцен»`;
   el("timeline-scale").textContent = `${Math.round(pxPerSecond)} px/с`;
 
   // Блоки и реплики — по событию делегата: список перерисовывается целиком.
@@ -710,11 +957,14 @@ async function loadScenes() {
   try {
     const scenes = await invoke("load_scenes", { out });
     state.scenes = scenes;
+    state.scenesOut = out;
     el("scene-count").textContent = scenes.length ? String(scenes.length) : "";
     renderScenes();
     renderTimeline();
     // Запись подключается по ссылке из метаданных: прогон заново не нужен.
     await loadMedia();
+    // Слой сцен мог измениться — план «Обработать» пересчитывается.
+    await refreshRunPlan();
   } catch (error) {
     setStatus(String(error), "error");
   }
@@ -747,6 +997,20 @@ function renderScenes() {
   });
 }
 
+// Убрать показанные сцены: они относятся к прежнему результату — другая
+// запись или другой каталог (REQ-00022). Шкала остаётся: по ней пойдёт
+// предварительная разбивка новой записи.
+function clearScenes() {
+  state.scenes = [];
+  state.activeScene = null;
+  state.scenesOut = "";
+  el("scene-count").textContent = "";
+  renderScenes();
+  renderTimeline();
+  el("detail-title").textContent = "Сцена";
+  el("detail").innerHTML = '<p class="muted">Выбери сцену в списке.</p>';
+}
+
 async function selectScene(id) {
   const scene = state.scenes.find((item) => item.sceneId === id);
   if (!scene) return;
@@ -759,18 +1023,29 @@ async function selectScene(id) {
     });
 
   el("detail-title").textContent = `Сцена #${scene.sceneId}${scene.disabled ? " · не распознавать" : ""}`;
-  const frame = await invoke("read_frame", { out: state.out, frame: scene.frame });
   const frames = await invoke("list_frames", { out: state.out });
+  // Кадр создаётся на этапе кадров: после «Анализа сцен» его ещё нет
+  // (REQ-00022) — сцена открывается без ошибки, фрагмент ждёт обработки.
+  let frame = null;
+  try {
+    frame = await invoke("read_frame", { out: state.out, frame: scene.frame });
+  } catch (err) {
+    frame = null;
+  }
 
   el("detail").innerHTML = `
+    ${frame ? `
     <div class="frame-wrap" id="frame-wrap">
       <img class="frame" id="frame-img" src="${frame}" alt="Кадр сцены ${scene.sceneId}" />
       <div class="roi-box" id="roi-box" hidden></div>
-    </div>
+    </div>` : `
+    <p class="empty" id="frame-missing">Кадр сцены ещё не создан — появится после обработки («Обработать»).
+      Цветной кадр можно посмотреть ниже.</p>`}
     <div class="block">
       <h3>Текст кадра</h3>
       <div class="ocr-text">${escapeHtml(scene.ocrText || "—")}</div>
     </div>
+    ${frame ? `
     <div class="block">
       <h3>Фрагмент кадра</h3>
       <p class="hint">
@@ -786,7 +1061,7 @@ async function selectScene(id) {
         placeholder="Распознанный текст фрагмента"></textarea>
       <div id="roi-meta" class="roi-meta"></div>
       <div id="roi-error" class="edit-error"></div>
-    </div>
+    </div>` : ""}
     <div class="block">
       <h3>Воспроизведение</h3>
       <p class="hint">
@@ -871,6 +1146,7 @@ async function selectScene(id) {
             <input id="edit-end" type="text" value="${scene.tEnd}" />
           </div>
         </div>
+        ${frames.length ? `
         <div class="field">
           <label for="edit-frame">Кадр</label>
           <select id="edit-frame">${frames
@@ -881,7 +1157,7 @@ async function selectScene(id) {
                 }>${item}</option>`
             )
             .join("")}</select>
-        </div>
+        </div>` : ""}
         <p class="hint">
           После сохранения пересобираются индекс и представление — видео заново
           не декодируется.
@@ -909,7 +1185,8 @@ async function selectScene(id) {
         playFrom(parseTimecode(item.dataset.time));
       });
     });
-  initRegion(scene);
+  // Фрагмент выделяют по кадру — без кадра инструмента нет (REQ-00022).
+  if (frame) initRegion(scene);
   initColorFrame(scene);
 }
 
@@ -1226,7 +1503,8 @@ async function saveEdit(event) {
       sceneId: scene.sceneId,
       tStart: el("edit-start").value.trim(),
       tEnd: el("edit-end").value.trim(),
-      frame: el("edit-frame").value,
+      // Кадр менять не для чего, пока кадры не созданы (REQ-00022).
+      frame: el("edit-frame") ? el("edit-frame").value : null,
     });
     setStatus(
       `сцена ${result.scene.sceneId} сохранена; пересобрано ${result.scenes} сцен, ` +
@@ -1306,12 +1584,33 @@ async function runSearch() {
 
 async function pickVideo() {
   const selected = await invoke("pick_video");
-  if (selected) el("video-path").value = selected;
+  if (selected) {
+    el("video-path").value = selected;
+    sourceFieldsChanged();
+  }
 }
 
 async function pickOut() {
   const selected = await invoke("pick_out_dir");
-  if (selected) el("out-path").value = selected;
+  if (selected) {
+    el("out-path").value = selected;
+    sourceFieldsChanged();
+  }
+}
+
+// Изменились запись или каталог результата: запись подключается к плееру, а
+// план «Обработать» пересчитывается (REQ-00022).
+async function sourceFieldsChanged() {
+  attachPickedVideo();
+  await refreshRunPlan();
+  // Показанные сцены относятся к прежнему результату — убираются, пока не
+  // загружены или не найдены заново: иначе на шкале другой записи остались
+  // бы чужие блоки.
+  const kept =
+    state.layer &&
+    state.layer.sameRecording &&
+    state.scenesOut === el("out-path").value.trim();
+  if (state.scenes.length && !kept) clearScenes();
 }
 
 // --- Служебное -------------------------------------------------------------
@@ -1333,7 +1632,12 @@ async function init() {
   listen("pipeline://finished", onFinished);
   listen("pipeline://failed", onFailed);
 
-  el("run").addEventListener("click", startRun);
+  el("run").addEventListener("click", runProcessing);
+  el("analyze").addEventListener("click", analyzeScenes);
+  // Запись подключается к плееру, как только указаны и она, и каталог
+  // результата (REQ-00022).
+  el("video-path").addEventListener("change", sourceFieldsChanged);
+  el("out-path").addEventListener("change", sourceFieldsChanged);
   el("reload").addEventListener("click", loadScenes);
   el("do-search").addEventListener("click", runSearch);
   el("query").addEventListener("keydown", (event) => {
