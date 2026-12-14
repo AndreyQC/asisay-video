@@ -18,7 +18,6 @@ use asisay_video_core::{Stage, PIPELINE_VERSION};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::media;
 use crate::state::AppState;
 
 /// Событие прогресса пайплайна: UI слушает его и обновляет этапы.
@@ -651,7 +650,7 @@ pub fn media_source(app: AppHandle, out: String) -> MediaView {
     }
 
     MediaView {
-        url: media::video_url(),
+        url: media_url(&app),
         path: source.path,
         duration_ms: source.duration_ms,
         width: source.width,
@@ -696,6 +695,15 @@ pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
         height: meta.height,
         fps: meta.fps,
     };
+    // Запись выбирают до первого прогона (REQ-00022) — каталога результата
+    // может ещё не быть, а ссылка на запись переживает перезапуск только в
+    // его `meta.json`.
+    if let Err(error) = std::fs::create_dir_all(&out) {
+        return MediaView::unavailable(
+            &source.path,
+            format!("каталог результата не создан: {error}"),
+        );
+    }
     let mut pipeline_meta = pipeline::read_meta(&out);
     pipeline_meta.source = Some(source.clone());
     if let Err(error) = pipeline::write_meta(&out, &pipeline_meta) {
@@ -707,7 +715,7 @@ pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
     }
 
     MediaView {
-        url: media::video_url(),
+        url: media_url(&app),
         path: source.path,
         duration_ms: source.duration_ms,
         width: source.width,
@@ -718,13 +726,79 @@ pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
     }
 }
 
-/// Запомнить запись в состоянии приложения — её отдаёт медиапротокол.
+/// Подключить запись к серверу отдачи — её получит плеер.
 fn set_media_source(app: &AppHandle, path: &Path) -> Result<(), String> {
-    let source = media::MediaSource::new(path.to_path_buf())?;
     let state = app.state::<AppState>();
-    let mut slot = state.media.lock().map_err(|_| "состояние занято".to_string())?;
-    *slot = Some(source);
-    Ok(())
+    state
+        .media
+        .as_ref()
+        .ok_or_else(|| "локальный сервер отдачи записи не запущен".to_string())?
+        .set_source(path.to_path_buf())
+}
+
+/// Адрес записи для плеера; пусто — сервер отдачи не запущен.
+fn media_url(app: &AppHandle) -> String {
+    app.state::<AppState>()
+        .media
+        .as_ref()
+        .map(|server| server.url())
+        .unwrap_or_default()
+}
+
+/// Слой сцен каталога результата для интерфейса (REQ-00022).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SceneLayerView {
+    /// Сцен в `scenes.jsonl`; 0 — файла нет или он не читается.
+    pub scenes: usize,
+    /// Сцены посчитаны по той же записи, что выбрана сейчас.
+    pub same_recording: bool,
+}
+
+/// Слой сцен каталога результата (REQ-00022).
+///
+/// По нему интерфейс решает, что выполнит «Обработать»: если в каталоге
+/// уже лежат сцены **этой** записи — обработка продолжает с этапа кадров,
+/// а детект сцен не повторяется (ручные правки сцен не затираются); иначе —
+/// полный прогон, как раньше.
+#[tauri::command]
+pub fn scene_layer(out: String, video: String) -> SceneLayerView {
+    scene_layer_of(&PathBuf::from(out), &video)
+}
+
+fn scene_layer_of(out: &Path, video: &str) -> SceneLayerView {
+    let scenes = pipeline::read_scenes(out)
+        .map(|scenes| scenes.len())
+        .unwrap_or(0);
+    let same_recording = scenes > 0
+        && pipeline::read_source(out)
+            .is_some_and(|source| same_recording_path(&source.path, video));
+    SceneLayerView {
+        scenes,
+        same_recording,
+    }
+}
+
+/// Один и тот же файл записи: путь в метаданных может отличаться от
+/// выбранного в форме регистром, разделителями и лишним слэшем в конце.
+fn same_recording_path(left: &str, right: &str) -> bool {
+    fn normalize(value: &str) -> String {
+        let mut normalized = String::with_capacity(value.len());
+        for (position, ch) in value.trim().chars().enumerate() {
+            let slash = if ch == '\\' { '/' } else { ch };
+            // Два слэша в начале — сетевой путь (`\\server\share`), внутри —
+            // повтор, он ничего не значит.
+            if slash == '/' && position > 1 && normalized.ends_with('/') {
+                continue;
+            }
+            normalized.push(slash);
+        }
+        while normalized.len() > 1 && normalized.ends_with('/') {
+            normalized.pop();
+        }
+        normalized.to_lowercase()
+    }
+    !left.trim().is_empty() && normalize(left) == normalize(right)
 }
 
 /// Итог разбивки сцены для интерфейса (REQ-00020).
@@ -1266,5 +1340,115 @@ mod tests {
             serde_json::from_str(&parsed["roi"].to_string()).expect("выделение разобрано");
         assert_eq!(back.width, 4600.0);
         assert_eq!(back.height, 700.0);
+    }
+
+    #[test]
+    fn one_recording_is_recognized_ignoring_case_and_separators() {
+        // Ссылка в `meta.json` записана тем видом пути, каким запись выбрали
+        // в прошлый раз; сейчас её могли выбрать иначе (REQ-00022).
+        assert!(same_recording_path(
+            r"D:\Donwloads_dump\Record.webm",
+            "D:/Donwloads_dump/Record.webm"
+        ));
+        assert!(same_recording_path(
+            "d:/donwloads_dump//record.webm/",
+            "D:\\Donwloads_dump\\Record.WEBM"
+        ));
+        assert!(same_recording_path(
+            r"\\server\share\record.mp4",
+            "//server/share/record.mp4"
+        ));
+        assert!(!same_recording_path(
+            "D:/Donwloads_dump/Record.webm",
+            "D:/Donwloads_dump/Other.webm"
+        ));
+        assert!(!same_recording_path("", "D:/Donwloads_dump/Record.webm"));
+        assert!(!same_recording_path("   ", "   "));
+    }
+
+    #[test]
+    fn scene_layer_is_recognized_only_for_the_same_recording() {
+        // «Обработать» продолжает с кадров только тогда, когда в каталоге
+        // лежат сцены той записи, что выбрана сейчас (REQ-00022).
+        let dir = std::env::temp_dir().join(format!("asisay-scene-layer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let video = dir.join("record.mp4");
+        assert_eq!(
+            scene_layer_of(&dir, &video.display().to_string()),
+            SceneLayerView {
+                scenes: 0,
+                same_recording: false
+            },
+            "без каталога результата слой пуст"
+        );
+
+        std::fs::create_dir_all(dir.join("other")).expect("каталог создан");
+        assert_eq!(
+            scene_layer_of(&dir.join("other"), &video.display().to_string()),
+            SceneLayerView {
+                scenes: 0,
+                same_recording: false
+            },
+            "пустой каталог результата — полный прогон"
+        );
+
+        std::fs::create_dir_all(&dir).expect("каталог создан");
+        let scenes = vec![
+            asisay_video_format::Scene {
+                scene_id: 0,
+                t_start: "00:00:00.000".into(),
+                t_end: "00:00:10.000".into(),
+                t_start_ms: 0,
+                t_end_ms: 10_000,
+                ..Default::default()
+            },
+            asisay_video_format::Scene {
+                scene_id: 10_000,
+                t_start: "00:00:10.000".into(),
+                t_end: "00:00:25.000".into(),
+                t_start_ms: 10_000,
+                t_end_ms: 25_000,
+                ..Default::default()
+            },
+        ];
+        pipeline::write_scenes(&dir, &scenes).expect("сцены записаны");
+        let mut meta = pipeline::build_meta(&asisay_video_core::scene::DetectParams::default());
+        meta.source = Some(asisay_video_format::SourceMeta {
+            path: format!(r"{}", video.display()).replace('/', "\\"),
+            duration_ms: 25_000,
+            width: 1920,
+            height: 1080,
+            fps: 16.0,
+        });
+        pipeline::write_meta(&dir, &meta).expect("метаданные записаны");
+
+        assert_eq!(
+            scene_layer_of(&dir, &format!("{}", video.display()).replace('\\', "/")),
+            SceneLayerView {
+                scenes: 2,
+                same_recording: true
+            },
+            "сцены этой записи — обработка продолжает с кадров"
+        );
+        assert_eq!(
+            scene_layer_of(&dir, &dir.join("another.mp4").display().to_string()),
+            SceneLayerView {
+                scenes: 2,
+                same_recording: false
+            },
+            "сцены другой записи — полный прогон"
+        );
+
+        std::fs::write(dir.join("scenes.jsonl"), "{не сцена").expect("файл испорчен");
+        assert_eq!(
+            scene_layer_of(&dir, &video.display().to_string()),
+            SceneLayerView {
+                scenes: 0,
+                same_recording: false
+            },
+            "не читаемый слой сцен считается пустым"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
