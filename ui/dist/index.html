@@ -70,8 +70,10 @@
           </div>
         </div>
         <p class="hint">
-          Щелчок по блоку открывает сцену, двойной — играет с этого момента.
-          Кадры сцен заранее не грузятся.
+          До «Анализа сцен» шкала размечена предварительными равными отрезками —
+          только для навигации. Щелчок ставит курсор, двойной — играет с этого
+          момента; щелчок по блоку сцены открывает сцену. Кадры сцен заранее не
+          грузятся.
         </p>
       </section>
 
@@ -81,7 +83,7 @@
         <div class="field">
           <label for="video-path">Видеозапись</label>
           <div class="row">
-            <input id="video-path" type="text" placeholder="путь к .mp4" spellcheck="false" />
+            <input id="video-path" type="text" placeholder="путь к записи: .mp4, .webm, .mov, .mkv" spellcheck="false" />
             <button id="pick-video" class="ghost" type="button">Обзор…</button>
           </div>
         </div>
@@ -112,10 +114,18 @@
           </div>
         </details>
 
+        <p class="hint">
+          Порядок: выберите запись — она сразу откроется в плеере и на
+          таймлайне. «Анализ сцен» найдёт сцены без остальной обработки;
+          границы можно поправить. «Обработать» выполнит остальное.
+        </p>
+
         <div class="actions">
+          <button id="analyze" class="primary" type="button">Анализ сцен</button>
           <button id="run" class="primary" type="button">Обработать</button>
           <button id="reload" class="ghost" type="button">Загрузить представление</button>
         </div>
+        <p class="hint" id="run-plan"></p>
 
         <div class="progress" id="progress" hidden>
           <div class="progress-bar" id="progress-bar"></div>

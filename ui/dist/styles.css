@@ -183,6 +183,7 @@ button.primary {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 12px;
 }
@@ -716,4 +717,28 @@ input.volume:focus {
     transparent 8px
   );
   border-color: var(--warn);
+}
+
+/* --- Предварительная разбивка таймлайна (REQ-00022) ------------------------ */
+
+/* Равные отрезки до анализа сцен: только навигация, поэтому заметно легче
+   блоков сцен — пунктирный контур без заливки. */
+.timeline-seg {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  border: 1px dashed var(--line);
+  border-radius: 5px;
+  cursor: crosshair;
+  overflow: hidden;
+}
+
+.timeline-seg:hover {
+  border-color: var(--muted);
+}
+
+.timeline-seg.current {
+  border-color: var(--accent);
+  border-style: solid;
+  background: var(--accent-soft);
 }
