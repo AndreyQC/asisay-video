@@ -18,7 +18,6 @@ use asisay_video_core::{Stage, PIPELINE_VERSION};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
-use crate::media;
 use crate::state::AppState;
 
 /// Событие прогресса пайплайна: UI слушает его и обновляет этапы.
@@ -651,7 +650,7 @@ pub fn media_source(app: AppHandle, out: String) -> MediaView {
     }
 
     MediaView {
-        url: media::video_url(),
+        url: media_url(&app),
         path: source.path,
         duration_ms: source.duration_ms,
         width: source.width,
@@ -707,7 +706,7 @@ pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
     }
 
     MediaView {
-        url: media::video_url(),
+        url: media_url(&app),
         path: source.path,
         duration_ms: source.duration_ms,
         width: source.width,
@@ -718,13 +717,23 @@ pub fn set_media(app: AppHandle, out: String, path: String) -> MediaView {
     }
 }
 
-/// Запомнить запись в состоянии приложения — её отдаёт медиапротокол.
+/// Подключить запись к серверу отдачи — её получит плеер.
 fn set_media_source(app: &AppHandle, path: &Path) -> Result<(), String> {
-    let source = media::MediaSource::new(path.to_path_buf())?;
     let state = app.state::<AppState>();
-    let mut slot = state.media.lock().map_err(|_| "состояние занято".to_string())?;
-    *slot = Some(source);
-    Ok(())
+    state
+        .media
+        .as_ref()
+        .ok_or_else(|| "локальный сервер отдачи записи не запущен".to_string())?
+        .set_source(path.to_path_buf())
+}
+
+/// Адрес записи для плеера; пусто — сервер отдачи не запущен.
+fn media_url(app: &AppHandle) -> String {
+    app.state::<AppState>()
+        .media
+        .as_ref()
+        .map(|server| server.url())
+        .unwrap_or_default()
 }
 
 /// Итог разбивки сцены для интерфейса (REQ-00020).

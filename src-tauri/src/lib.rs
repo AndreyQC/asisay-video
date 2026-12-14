@@ -21,32 +21,16 @@ pub mod media;
 pub mod state;
 
 use state::AppState;
-use tauri::Manager;
 
 /// Собрать и запустить приложение.
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(AppState::default())
-        // Локальный протокол отдачи исходной записи (REQ-00019): файл
-        // отдаётся как есть, с поддержкой range-запросов — перемотка не
+        // Сервер отдачи записи (REQ-00019) запускается вместе с состоянием и
+        // слушает только 127.0.0.1: файл читается с диска и пишется в
+        // соединение порциями, с поддержкой диапазонов — перемотка не
         // перечитывает запись целиком.
-        .register_asynchronous_uri_scheme_protocol(media::SCHEME, |ctx, request, responder| {
-            let source = ctx
-                .app_handle()
-                .state::<AppState>()
-                .media
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-            std::thread::spawn(move || {
-                let response = match source {
-                    Some(source) => media::serve(&source, &request),
-                    None => media::error_response("запись не выбрана"),
-                };
-                responder.respond(response);
-            });
-        })
+        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::start_run,
             commands::load_scenes,
